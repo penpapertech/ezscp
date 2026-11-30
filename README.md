@@ -32,7 +32,7 @@ on Debian/Ubuntu: `libxkbcommon-dev libwayland-dev libx11-dev libgl1-mesa-dev`.
 
 GitHub Actions builds Linux (x86_64), Windows (x86_64) and a universal macOS
 app (Apple Silicon + Intel) on every push to `main`; download them from the
-run's **Artifacts** section. Pushing a tag like `v0.1.0` also publishes them as
+run's **Summary** page, in the **Artifacts** list at the bottom. Pushing a tag like `v0.1.0` also publishes them as
 a GitHub Release.
 
 **macOS:** open `ezscp-macos.dmg` and drag **ezscp** onto **Applications**.

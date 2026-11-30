@@ -29,7 +29,7 @@ jobs:
             target: x86_64-pc-windows-msvc
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
@@ -64,17 +64,18 @@ jobs:
           Compress-Archive -Path target/${{ matrix.target }}/release/ezscp.exe `
             -DestinationPath dist/ezscp-${{ matrix.name }}.zip
 
-      - uses: actions/upload-artifact@v4
+      # archive: false = the file itself is the download, not a zip around it
+      - uses: actions/upload-artifact@v7
         with:
-          name: ezscp-${{ matrix.name }}
-          path: dist/ezscp-*
+          path: dist/ezscp-${{ matrix.name }}.${{ runner.os == 'Windows' && 'zip' || 'tar.gz' }}
+          archive: false
           if-no-files-found: error
 
   macos:
     name: macos-universal (.app / .dmg)
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
@@ -83,10 +84,10 @@ jobs:
           key: macos-universal
       - name: Build ezscp.app and disk image
         run: ./macos/make-app.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
-          name: ezscp-macos
           path: dist/ezscp-macos.dmg
+          archive: false
           if-no-files-found: error
 
   release:
@@ -95,11 +96,11 @@ jobs:
     needs: [build, macos]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           files: dist/*
           generate_release_notes: true
