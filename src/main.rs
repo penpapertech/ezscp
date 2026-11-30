@@ -46,7 +46,10 @@ fn main() -> eframe::Result {
             .with_title("ezscp")
             .with_inner_size([1180.0, 720.0])
             .with_min_inner_size([720.0, 420.0])
-            .with_drag_and_drop(true),
+            .with_drag_and_drop(true)
+            .with_icon(std::sync::Arc::new(
+                eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon-256.png")).unwrap_or_default(),
+            )),
         ..Default::default()
     };
     eframe::run_native("ezscp", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, quick)))))

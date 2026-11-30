@@ -104,8 +104,11 @@ impl App {
             s.interaction.selectable_labels = false;
         });
         let cfg = Config::load();
+        // Apps launched from Finder / the Start menu get "/" (or the install
+        // dir) as their working directory; open the home folder instead.
         let start = std::env::current_dir()
             .ok()
+            .filter(|p| p.parent().is_some() && launched_from_terminal())
             .or_else(dirs::home_dir)
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|| "/".into());
@@ -1080,6 +1083,11 @@ impl App {
             None => {}
         }
     }
+}
+
+/// True when started from a shell, where the working directory is meaningful.
+fn launched_from_terminal() -> bool {
+    std::env::var_os("TERM").is_some() || std::env::var_os("PROMPT").is_some() || std::env::var_os("PWD").is_some()
 }
 
 fn clean_local(p: PathBuf) -> String {

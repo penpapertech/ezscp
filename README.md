@@ -30,14 +30,19 @@ on Debian/Ubuntu: `libxkbcommon-dev libwayland-dev libx11-dev libgl1-mesa-dev`.
 
 ### Prebuilt binaries
 
-GitHub Actions builds Linux (x86_64), Windows (x86_64) and macOS (Apple
-Silicon and Intel) on every push to `main`; download them from the run's
-**Artifacts** section. Pushing a tag like `v0.1.0` also publishes them as a
-GitHub Release.
+GitHub Actions builds Linux (x86_64), Windows (x86_64) and a universal macOS
+app (Apple Silicon + Intel) on every push to `main`; download them from the
+run's **Artifacts** section. Pushing a tag like `v0.1.0` also publishes them as
+a GitHub Release.
 
-The macOS binary is unsigned, so Gatekeeper blocks it the first time. After
-extracting, run `xattr -d com.apple.quarantine ./ezscp` (or right-click →
-Open).
+**macOS:** open `ezscp-macos.dmg` and drag **ezscp** onto **Applications**.
+The app isn't notarized by Apple, so the first launch is blocked: go to
+**System Settings → Privacy & Security**, click **Open Anyway** next to the
+ezscp message, and confirm. (Or run `xattr -dr com.apple.quarantine
+/Applications/ezscp.app` once.) After that it opens normally.
+
+To build the app yourself on a Mac: `./macos/make-app.sh` (writes
+`dist/ezscp.app` and `dist/ezscp-macos.dmg`).
 
 ## Keys
 
