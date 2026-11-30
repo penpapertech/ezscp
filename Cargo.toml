@@ -1,0 +1,23 @@
+[package]
+name = "ezscp"
+version = "0.1.0"
+edition = "2024"
+description = "A cross-platform two-pane SFTP file manager"
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+dirs = "7"
+eframe = { version = "0.35", default-features = false, features = ["glow", "default_fonts", "wayland", "x11"] }
+egui = "0.35"
+egui_extras = "0.35"
+russh = { version = "0.65", default-features = false, features = ["ring", "rsa", "flate2"] }
+russh-sftp = "4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "fs", "io-util", "net", "time", "macros"] }
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+strip = true
