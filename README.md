@@ -46,15 +46,21 @@ To build the app yourself on a Mac: `./macos/make-app.sh` (writes
 
 ## Keys
 
-| Key | Action |
-| --- | --- |
-| F5 | Copy selection to the other side |
-| F2 / F7 / F8 or Delete | Rename / new folder / delete |
-| Enter / Backspace | Open folder / parent folder |
-| Tab | Switch pane |
-| Ctrl+A, Ctrl/Shift+click | Select all / multi-select |
-| Ctrl+R / Ctrl+N | Refresh / new session |
-| Drag / double-click the divider | Resize panes / reset to 50:50 |
+| Key (Windows / Linux) | Key (macOS) | Action |
+| --- | --- | --- |
+| F5 or Ctrl+T | Cmd+T | Copy selection to the other side |
+| F2 or Ctrl+E | Cmd+E | Rename |
+| F7 or Ctrl+Shift+N | Cmd+Shift+N | New folder |
+| F8, Delete or Ctrl+Backspace | Cmd+Backspace | Delete |
+| Enter or Ctrl+Down | Return or Cmd+Down | Open folder |
+| Backspace or Ctrl+Up | Cmd+Up | Parent folder |
+| Tab | Tab | Switch pane |
+| Arrows, Home/End, PgUp/PgDn | same | Move the cursor |
+| Ctrl+A, Ctrl/Shift+click | Cmd+A, Cmd/Shift+click | Select all / multi-select |
+| Ctrl+R | Cmd+R | Refresh |
+| Ctrl+B | Cmd+B | Bookmark the current folder |
+| Ctrl+N / Ctrl+D | Cmd+N / Cmd+D | New session / disconnect |
+| Drag / double-click the divider | same | Resize panes / reset to 50:50 |
 
 Settings live in the platform config directory (`~/.config/ezscp/config.json`
 on Linux, `~/Library/Application Support/ezscp` on macOS,

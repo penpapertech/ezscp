@@ -165,6 +165,14 @@ impl Pane {
         self.scroll_to = Some(next);
     }
 
+    /// Home / End: put the cursor on the first or last row.
+    pub fn jump(&mut self, to_end: bool) {
+        if !self.entries.is_empty() {
+            self.cursor = Some(if to_end { self.entries.len() - 1 } else { 0 });
+            self.move_cursor(0);
+        }
+    }
+
     /// Enter key: open the folder under the cursor.
     pub fn open_cursor(&self) -> Option<Action> {
         let e = self.entries.get(self.cursor?)?;

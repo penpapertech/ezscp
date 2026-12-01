@@ -666,43 +666,64 @@ impl App {
             return;
         }
         let side = self.focus;
-        let (mut mv, mut open, mut all) = (0i32, false, false);
+        let connected = self.connected();
+        let busy = self.conn != ConnState::Disconnected;
+        let (mut mv, mut open, mut all, mut jump) = (0i32, false, false, 0i32);
+        // Every F-key action also has a Ctrl (Cmd on macOS) combo, because
+        // Mac keyboards send F-keys only while Fn is held.
         ctx.input(|i| {
-            if i.key_pressed(Key::F5) {
+            let m = i.modifiers;
+            let plain = !m.command && !m.alt && !m.shift;
+            let cmd = m.command && !m.alt && !m.shift;
+            let cmd_shift = m.command && m.shift && !m.alt;
+            let key = |k| i.key_pressed(k);
+            if connected && ((plain && key(Key::F5)) || (cmd && key(Key::T))) {
                 actions.push(Action::TransferSelection(side));
             }
-            if i.key_pressed(Key::F2) {
+            if (plain && key(Key::F2)) || (cmd && key(Key::E)) {
                 actions.push(Action::Rename(side));
             }
-            if i.key_pressed(Key::F7) {
+            if (plain && key(Key::F7)) || (cmd_shift && key(Key::N)) {
                 actions.push(Action::Mkdir(side));
             }
-            if i.key_pressed(Key::F8) || i.key_pressed(Key::Delete) {
+            if (plain && (key(Key::F8) || key(Key::Delete))) || (cmd && key(Key::Backspace)) {
                 actions.push(Action::Delete(side));
             }
-            if i.key_pressed(Key::Backspace) {
+            if (plain && key(Key::Backspace)) || (cmd && key(Key::ArrowUp)) {
                 actions.push(Action::Up(side));
             }
-            if i.modifiers.command && i.key_pressed(Key::R) {
+            if cmd && key(Key::R) {
                 actions.push(Action::Refresh(side));
             }
-            if i.modifiers.command && i.key_pressed(Key::N) {
+            if cmd && key(Key::N) {
                 actions.push(Action::ShowLogin);
             }
-            if i.key_pressed(Key::Tab) {
+            if busy && cmd && key(Key::D) {
+                actions.push(Action::Disconnect);
+            }
+            if cmd && key(Key::B) {
+                actions.push(Action::AddBookmark(side));
+            }
+            if plain && key(Key::Tab) {
                 actions.push(Action::Focus(side.other()));
             }
-            all = i.modifiers.command && i.key_pressed(Key::A);
-            open = i.key_pressed(Key::Enter);
-            mv = i.key_pressed(Key::ArrowDown) as i32 - i.key_pressed(Key::ArrowUp) as i32;
-            if i.key_pressed(Key::PageDown) {
-                mv = 15;
-            }
-            if i.key_pressed(Key::PageUp) {
-                mv = -15;
+            all = cmd && key(Key::A);
+            open = (plain && key(Key::Enter)) || (cmd && key(Key::ArrowDown));
+            if plain {
+                mv = key(Key::ArrowDown) as i32 - key(Key::ArrowUp) as i32;
+                if key(Key::PageDown) {
+                    mv = 15;
+                }
+                if key(Key::PageUp) {
+                    mv = -15;
+                }
+                jump = key(Key::End) as i32 - key(Key::Home) as i32;
             }
         });
         let pane = self.pane(side);
+        if jump != 0 {
+            pane.jump(jump > 0);
+        }
         if all {
             pane.selected = (0..pane.entries.len()).collect();
         }
@@ -723,10 +744,10 @@ impl App {
         egui::Panel::top("menu").show(ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button("Session", |ui| {
-                    if ui.button("New connection…    Ctrl+N").clicked() {
+                    if ui.add(egui::Button::new("New connection…").shortcut_text(keys("Ctrl+N", "Cmd+N"))).clicked() {
                         actions.push(Action::ShowLogin);
                     }
-                    if ui.add_enabled(busy, egui::Button::new("Disconnect")).clicked() {
+                    if ui.add_enabled(busy, egui::Button::new("Disconnect").shortcut_text(keys("Ctrl+D", "Cmd+D"))).clicked() {
                         actions.push(Action::Disconnect);
                     }
                     ui.separator();
@@ -735,16 +756,16 @@ impl App {
                     }
                 });
                 ui.menu_button("Files", |ui| {
-                    if ui.add_enabled(connected, egui::Button::new("Copy to other side    F5")).clicked() {
+                    if ui.add_enabled(connected, egui::Button::new("Copy to other side").shortcut_text(keys("F5 / Ctrl+T", "Cmd+T"))).clicked() {
                         actions.push(Action::TransferSelection(side));
                     }
-                    if ui.button("Rename    F2").clicked() {
+                    if ui.add(egui::Button::new("Rename").shortcut_text(keys("F2 / Ctrl+E", "Cmd+E"))).clicked() {
                         actions.push(Action::Rename(side));
                     }
-                    if ui.button("New folder    F7").clicked() {
+                    if ui.add(egui::Button::new("New folder").shortcut_text(keys("F7 / Ctrl+Shift+N", "Cmd+Shift+N"))).clicked() {
                         actions.push(Action::Mkdir(side));
                     }
-                    if ui.button("Delete    F8").clicked() {
+                    if ui.add(egui::Button::new("Delete").shortcut_text(keys("F8 / Del", "Cmd+Backspace"))).clicked() {
                         actions.push(Action::Delete(side));
                     }
                 });
@@ -754,6 +775,9 @@ impl App {
                         self.local.refilter(h);
                         self.remote_pane.refilter(h);
                         self.save_cfg();
+                    }
+                    if ui.add(egui::Button::new("Refresh").shortcut_text(keys("Ctrl+R", "Cmd+R"))).clicked() {
+                        actions.push(Action::Refresh(side));
                     }
                     if ui.button("Refresh both panes").clicked() {
                         actions.push(Action::Refresh(Side::Local));
@@ -767,27 +791,27 @@ impl App {
         egui::Panel::top("toolbar").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().button_padding = egui::vec2(8.0, 4.0);
-                if ui.button("🖧 New session").on_hover_text("Open the login dialog (Ctrl+N)").clicked() {
+                if ui.button("🖧 New session").on_hover_text(format!("Open the login dialog ({})", keys("Ctrl+N", "Cmd+N"))).clicked() {
                     actions.push(Action::ShowLogin);
                 }
                 if ui.add_enabled(busy, egui::Button::new("⏏ Disconnect")).clicked() {
                     actions.push(Action::Disconnect);
                 }
                 ui.separator();
-                if ui.add_enabled(connected, egui::Button::new("Upload ➡")).on_hover_text("Copy the local selection to the server").clicked() {
+                if ui.add_enabled(connected, egui::Button::new("Upload ➡")).on_hover_text(format!("Copy the local selection to the server ({})", keys("F5 / Ctrl+T", "Cmd+T"))).clicked() {
                     actions.push(Action::TransferSelection(Side::Local));
                 }
-                if ui.add_enabled(connected, egui::Button::new("⬅ Download")).on_hover_text("Copy the remote selection to this computer").clicked() {
+                if ui.add_enabled(connected, egui::Button::new("⬅ Download")).on_hover_text(format!("Copy the remote selection to this computer ({})", keys("F5 / Ctrl+T", "Cmd+T"))).clicked() {
                     actions.push(Action::TransferSelection(Side::Remote));
                 }
                 ui.separator();
-                if ui.button("🗀 New folder").on_hover_text("F7").clicked() {
+                if ui.button("🗀 New folder").on_hover_text(keys("F7 / Ctrl+Shift+N", "Cmd+Shift+N")).clicked() {
                     actions.push(Action::Mkdir(side));
                 }
-                if ui.button("✏ Rename").on_hover_text("F2").clicked() {
+                if ui.button("✏ Rename").on_hover_text(keys("F2 / Ctrl+E", "Cmd+E")).clicked() {
                     actions.push(Action::Rename(side));
                 }
-                if ui.button("🗑 Delete").on_hover_text("F8 / Delete").clicked() {
+                if ui.button("🗑 Delete").on_hover_text(keys("F8 / Delete", "Cmd+Backspace")).clicked() {
                     actions.push(Action::Delete(side));
                 }
             });
@@ -805,7 +829,22 @@ impl App {
                 };
                 let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), Sense::hover());
                 ui.painter().circle_filled(rect.center(), 4.0, color);
-                ui.add(egui::Label::new(&self.status).truncate());
+
+                // Shortcut hints on the right, dropping the least important
+                // ones until the status message keeps at least 200px.
+                let hints = shortcut_hints(self.connected(), self.conn != ConnState::Disconnected);
+                let room = ui.available_width() - 200.0;
+                let galley = (0..=hints.len()).rev().map(|n| hints_galley(ui, &hints[..n])).find(|g| g.size().x <= room);
+                let hint_w = galley.as_ref().map_or(0.0, |g| g.size().x + 8.0);
+                let status_w = (ui.available_width() - hint_w).max(0.0);
+                ui.allocate_ui_with_layout(egui::vec2(status_w, ui.available_height()), Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(egui::Label::new(&self.status).truncate());
+                });
+                if let Some(g) = galley {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add(egui::Label::new(g).selectable(false)).on_hover_text(shortcut_help());
+                    });
+                }
             });
         });
         if !self.jobs.is_empty() {
@@ -1087,6 +1126,85 @@ impl App {
 
 /// Narrowest a pane may get: enough for the toolbar buttons and the start
 /// of the file names.
+// ------------------------------------------------------------ shortcuts
+
+const MAC: bool = cfg!(target_os = "macos");
+
+/// Pick the label for this platform: Ctrl/F-keys elsewhere, Cmd on macOS.
+fn keys(other: &'static str, mac: &'static str) -> &'static str {
+    if MAC { mac } else { other }
+}
+
+/// Short `key action` pairs for the status bar, most important first.
+fn shortcut_hints(connected: bool, busy: bool) -> Vec<(&'static str, &'static str)> {
+    let mut v = Vec::new();
+    if connected {
+        v.push((keys("F5", "Cmd+T"), "Copy"));
+    }
+    v.extend([
+        (keys("F2", "Cmd+E"), "Rename"),
+        (keys("F7", "Cmd+Shift+N"), "MkDir"),
+        (keys("F8", "Cmd+Bksp"), "Delete"),
+        (keys("Enter", "Return"), "Open"),
+        (keys("Bksp", "Cmd+Up"), "Up"),
+        ("Tab", "Switch"),
+        (keys("Ctrl+R", "Cmd+R"), "Refresh"),
+        (keys("Ctrl+B", "Cmd+B"), "Bookmark"),
+    ]);
+    v.push(if busy { (keys("Ctrl+D", "Cmd+D"), "Disconnect") } else { (keys("Ctrl+N", "Cmd+N"), "Connect") });
+    v
+}
+
+fn hints_galley(ui: &egui::Ui, hints: &[(&str, &str)]) -> Arc<egui::Galley> {
+    use egui::text::{LayoutJob, TextFormat};
+    let font = egui::FontId::proportional(11.5);
+    let key = TextFormat { font_id: font.clone(), color: ui.visuals().strong_text_color(), ..Default::default() };
+    let label = TextFormat { font_id: font, color: ui.visuals().weak_text_color(), ..Default::default() };
+    let mut job = LayoutJob::default();
+    for (i, (k, a)) in hints.iter().enumerate() {
+        if i > 0 {
+            job.append("   ", 0.0, label.clone());
+        }
+        job.append(k, 0.0, key.clone());
+        job.append(" ", 0.0, label.clone());
+        job.append(a, 0.0, label.clone());
+    }
+    ui.fonts_mut(|f| f.layout_job(job))
+}
+
+fn shortcut_help() -> &'static str {
+    if MAC {
+        "Cmd+T  Copy selection to the other side\n\
+         Cmd+E  Rename\n\
+         Cmd+Shift+N  New folder\n\
+         Cmd+Backspace / fn+Delete  Delete\n\
+         Return / Cmd+Down  Open folder\n\
+         Cmd+Up  Parent folder\n\
+         Tab  Switch pane\n\
+         Up / Down / Home / End / PgUp / PgDn  Move\n\
+         Cmd+A  Select all\n\
+         Cmd+R  Refresh\n\
+         Cmd+B  Bookmark this folder\n\
+         Cmd+N  New connection\n\
+         Cmd+D  Disconnect\n\
+         (F2 / F5 / F7 / F8 also work with fn)"
+    } else {
+        "F5 / Ctrl+T  Copy selection to the other side\n\
+         F2 / Ctrl+E  Rename\n\
+         F7 / Ctrl+Shift+N  New folder\n\
+         F8 / Delete / Ctrl+Backspace  Delete\n\
+         Enter / Ctrl+Down  Open folder\n\
+         Backspace / Ctrl+Up  Parent folder\n\
+         Tab  Switch pane\n\
+         Up / Down / Home / End / PgUp / PgDn  Move\n\
+         Ctrl+A  Select all\n\
+         Ctrl+R  Refresh\n\
+         Ctrl+B  Bookmark this folder\n\
+         Ctrl+N  New connection\n\
+         Ctrl+D  Disconnect"
+    }
+}
+
 const MIN_PANE: f32 = 240.0;
 const DIVIDER: f32 = 6.0;
 
