@@ -95,6 +95,7 @@ footer { padding: 56px 0 40px; color: var(--muted); font-size: 14px; text-align:
       <a class="btn" href="https://github.com/penpapertech/ezscp/releases/latest/download/ezscp-linux-x86_64.tar.gz">Linux<small>x86_64 · .tar.gz</small></a>
       <a class="btn alt" href="https://github.com/penpapertech/ezscp">Source<small>on GitHub</small></a>
     </div>
+    <p class="note" id="dlnote" hidden><b>Downloading…</b> check your browser's Downloads folder.</p>
     <p class="note">Single small app, nothing else to install. <a href="https://github.com/penpapertech/ezscp/releases">All releases</a></p>
 
     <div class="window" role="img" aria-label="Illustration of the ezscp window: local files on the left, server files on the right">
@@ -178,5 +179,10 @@ footer { padding: 56px 0 40px; color: var(--muted); font-size: 14px; text-align:
     <a href="https://github.com/penpapertech/ezscp">github.com/penpapertech/ezscp</a>
   </footer>
 </div>
+<script>
+document.querySelectorAll(".dl .btn:not(.alt)").forEach(function (b) {
+  b.addEventListener("click", function () { document.getElementById("dlnote").hidden = false; });
+});
+</script>
 </body>
 </html>
