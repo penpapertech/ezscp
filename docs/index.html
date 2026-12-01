@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ezscp — two-pane SFTP file manager</title>
+<meta name="description" content="A free, fast, two-pane SFTP file manager for Windows, macOS and Linux. Drag and drop, folder sync, zip downloads. Public domain.">
+<link rel="icon" href="icon.png">
+<style>
+:root {
+  --bg: #f7f8fa; --panel: #ffffff; --text: #1c2330; --muted: #5d6778;
+  --line: #e2e6ec; --accent: #2f6fdf; --accent-text: #ffffff; --accent-soft: #e8f0fd;
+  --win: #ffffff; --win-bar: #eef1f5; --sel: #d6e4fb; --code: #eef1f5;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #111418; --panel: #191d23; --text: #e6e9ee; --muted: #9aa3b2;
+    --line: #2a3038; --accent: #5b93f0; --accent-text: #0b1220; --accent-soft: #1b2638;
+    --win: #1b1f25; --win-bar: #23282f; --sel: #24406b; --code: #23282f;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text);
+  font: 16px/1.55 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+a { color: var(--accent); }
+.wrap { max-width: 1040px; margin: 0 auto; padding: 0 16px; }
+header { padding: 56px 0 24px; text-align: center; }
+header img { width: 88px; height: 88px; }
+h1 { font-size: 44px; margin: 8px 0 4px; letter-spacing: -0.02em; }
+.tag { font-size: 20px; color: var(--muted); margin: 0 auto 28px; max-width: 640px; }
+.dl { display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; }
+.btn { display: inline-block; padding: 12px 20px; border-radius: 10px; text-decoration: none;
+  font-weight: 600; background: var(--accent); color: var(--accent-text); }
+.btn.alt { background: var(--panel); color: var(--text); border: 1px solid var(--line); }
+.btn small { display: block; font-weight: 400; font-size: 12px; opacity: .8; }
+.note { color: var(--muted); font-size: 14px; margin-top: 14px; }
+
+/* illustration of the app window */
+.window { margin: 40px auto 0; max-width: 920px; background: var(--win); border: 1px solid var(--line);
+  border-radius: 12px; overflow: hidden; box-shadow: 0 20px 50px rgba(0,0,0,.12); font-size: 13px; text-align: left; }
+.bar { display: flex; gap: 6px; align-items: center; padding: 10px 12px; background: var(--win-bar); border-bottom: 1px solid var(--line); }
+.dot { width: 11px; height: 11px; border-radius: 50%; background: var(--line); }
+.bar .ttl { margin-left: 10px; color: var(--muted); }
+.tools { display: flex; gap: 8px; padding: 8px 12px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+.tools span { padding: 3px 9px; border: 1px solid var(--line); border-radius: 6px; }
+.panes { display: grid; grid-template-columns: 1fr 1fr; }
+.pane + .pane { border-left: 1px solid var(--line); }
+.path { padding: 6px 10px; border-bottom: 1px solid var(--line); color: var(--muted); font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pane table { width: 100%; border-collapse: collapse; }
+.pane td { padding: 4px 10px; white-space: nowrap; }
+.pane td.n { text-align: right; color: var(--muted); }
+.pane tr.sel td { background: var(--sel); }
+.status { padding: 6px 12px; border-top: 1px solid var(--line); color: var(--muted); font-size: 12px; display: flex; justify-content: space-between; gap: 12px; }
+.status b { color: var(--text); font-weight: 600; }
+.status .keys { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+section { padding: 56px 0 8px; }
+h2 { font-size: 28px; margin: 0 0 20px; letter-spacing: -0.01em; }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 18px 20px; }
+.card h3 { margin: 0 0 6px; font-size: 17px; }
+.card p { margin: 0; color: var(--muted); }
+.tbl { overflow-x: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; }
+.tbl table { width: 100%; border-collapse: collapse; min-width: 520px; }
+.tbl th, .tbl td { text-align: left; padding: 9px 14px; border-bottom: 1px solid var(--line); }
+.tbl tr:last-child td { border-bottom: 0; }
+.tbl th { font-size: 13px; color: var(--muted); font-weight: 600; }
+kbd { font: 12px ui-monospace, Menlo, Consolas, monospace; background: var(--code); border: 1px solid var(--line);
+  border-bottom-width: 2px; border-radius: 5px; padding: 1px 6px; white-space: nowrap; }
+code, pre { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 14px; background: var(--code); border-radius: 6px; }
+code { padding: 1px 5px; }
+pre { padding: 14px 16px; overflow-x: auto; }
+.steps { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; }
+.steps .card p + p { margin-top: 8px; }
+footer { padding: 56px 0 40px; color: var(--muted); font-size: 14px; text-align: center; }
+
+@media (max-width: 640px) {
+  h1 { font-size: 34px; }
+  .tag { font-size: 17px; }
+  .panes { grid-template-columns: 1fr; }
+  .pane + .pane { border-left: 0; border-top: 1px solid var(--line); }
+  .hide-sm { display: none; }
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <img src="icon.png" alt="">
+    <h1>ezscp</h1>
+    <p class="tag">A free, fast, two-pane SFTP file manager for Windows, macOS and Linux. Your computer on the left, the server on the right — just drag files across.</p>
+    <div class="dl">
+      <a class="btn" href="https://github.com/penpapertech/ezscp/releases/latest/download/ezscp-macos.dmg">macOS<small>Apple Silicon + Intel · .dmg</small></a>
+      <a class="btn" href="https://github.com/penpapertech/ezscp/releases/latest/download/ezscp-windows-x86_64.zip">Windows<small>64-bit · .zip</small></a>
+      <a class="btn" href="https://github.com/penpapertech/ezscp/releases/latest/download/ezscp-linux-x86_64.tar.gz">Linux<small>x86_64 · .tar.gz</small></a>
+      <a class="btn alt" href="https://github.com/penpapertech/ezscp">Source<small>on GitHub</small></a>
+    </div>
+    <p class="note">Single small app, nothing else to install. <a href="https://github.com/penpapertech/ezscp/releases">All releases</a></p>
+
+    <div class="window" role="img" aria-label="Illustration of the ezscp window: local files on the left, server files on the right">
+      <div class="bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="ttl">ezscp — deploy@example.com</span></div>
+      <div class="tools"><span>⬆ Upload</span><span>⬇ Download</span><span>🔃 Synchronize</span><span class="hide-sm">★ Bookmarks</span><span class="hide-sm">⟳ Refresh</span></div>
+      <div class="panes">
+        <div class="pane">
+          <div class="path">~/Projects/website</div>
+          <table>
+            <tr><td>📁 ..</td><td class="n"></td><td class="n hide-sm"></td></tr>
+            <tr><td>📁 assets</td><td class="n"></td><td class="n hide-sm">Nov 28 14:02</td></tr>
+            <tr class="sel"><td>📁 blog</td><td class="n"></td><td class="n hide-sm">Dec 1 09:15</td></tr>
+            <tr><td>📄 index.html</td><td class="n">12 KB</td><td class="n hide-sm">Dec 1 09:12</td></tr>
+            <tr><td>📄 style.css</td><td class="n">4 KB</td><td class="n hide-sm">Nov 30 18:40</td></tr>
+            <tr><td>📄 robots.txt</td><td class="n">1 KB</td><td class="n hide-sm">Oct 3 11:20</td></tr>
+          </table>
+        </div>
+        <div class="pane">
+          <div class="path">/var/www/site</div>
+          <table>
+            <tr><td>📁 ..</td><td class="n"></td><td class="n hide-sm"></td></tr>
+            <tr><td>📁 assets</td><td class="n"></td><td class="n hide-sm">Nov 28 14:05</td></tr>
+            <tr><td>📁 logs</td><td class="n"></td><td class="n hide-sm">Dec 1 08:00</td></tr>
+            <tr><td>📄 index.html</td><td class="n">11 KB</td><td class="n hide-sm">Nov 29 16:31</td></tr>
+            <tr><td>📄 style.css</td><td class="n">4 KB</td><td class="n hide-sm">Nov 30 18:40</td></tr>
+            <tr><td>📦 backup.zip</td><td class="n">38 MB</td><td class="n hide-sm">Nov 15 02:00</td></tr>
+          </table>
+        </div>
+      </div>
+      <div class="status"><span><b>Connected</b> · 1 folder selected</span><span class="keys hide-sm">F5 Copy · F2 Rename · F7 New folder · F8 Delete · Ctrl+S Sync</span></div>
+    </div>
+  </header>
+
+  <section>
+    <h2>What it does</h2>
+    <div class="grid">
+      <div class="card"><h3>Drag and drop</h3><p>Drag files and folders between the panes, or drop them from your desktop straight onto the window to upload.</p></div>
+      <div class="card"><h3>Folder sync</h3><p>Sync a local and a remote folder both ways or one way. See every change first. When a file differs on both sides, keep the later one, the larger one, or both. Nothing is ever deleted.</p></div>
+      <div class="card"><h3>Download as zip</h3><p>Grab a whole remote folder, or a few files, as a single zip — saved to the current folder or anywhere you choose.</p></div>
+      <div class="card"><h3>Safe transfers</h3><p>Files keep their modified dates, and copies go to a temporary file first, so an interrupted transfer never ruins the old version.</p></div>
+      <div class="card"><h3>Saved sites &amp; bookmarks</h3><p>Save your servers and favourite folders. Recent syncs can be run again from a drop-down. Passwords are never written to disk.</p></div>
+      <div class="card"><h3>Proper SSH security</h3><p>Keys, ssh-agent / Pageant, passwords or keyboard-interactive. Host keys are checked against <code>known_hosts</code>; changed keys are refused.</p></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Install</h2>
+    <div class="steps">
+      <div class="card"><h3>macOS</h3>
+        <p>Open <code>ezscp-macos.dmg</code> and drag <b>ezscp</b> onto <b>Applications</b>.</p>
+        <p>The first launch is blocked because the app isn't notarized by Apple. Go to <b>System Settings → Privacy &amp; Security</b>, click <b>Open Anyway</b>, and confirm. After that it opens normally.</p></div>
+      <div class="card"><h3>Windows</h3>
+        <p>Unzip and run <code>ezscp.exe</code>. If SmartScreen warns you, click <b>More info → Run anyway</b>.</p></div>
+      <div class="card"><h3>Linux</h3>
+        <pre>tar -xzf ezscp-linux-x86_64.tar.gz
+./ezscp</pre></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Keyboard shortcuts</h2>
+    <div class="tbl"><table>
+      <tr><th>Windows / Linux</th><th>macOS</th><th>Action</th></tr>
+      <tr><td><kbd>F5</kbd> or <kbd>Ctrl+T</kbd></td><td><kbd>⌘T</kbd></td><td>Copy to the other side</td></tr>
+      <tr><td><kbd>F2</kbd> or <kbd>Ctrl+E</kbd></td><td><kbd>⌘E</kbd></td><td>Rename</td></tr>
+      <tr><td><kbd>F7</kbd> or <kbd>Ctrl+Shift+N</kbd></td><td><kbd>⌘⇧N</kbd></td><td>New folder</td></tr>
+      <tr><td><kbd>F8</kbd>, <kbd>Delete</kbd> or <kbd>Ctrl+Backspace</kbd></td><td><kbd>⌘⌫</kbd></td><td>Delete</td></tr>
+      <tr><td><kbd>Enter</kbd> or <kbd>Ctrl+↓</kbd></td><td><kbd>Return</kbd> or <kbd>⌘↓</kbd></td><td>Open folder</td></tr>
+      <tr><td><kbd>Backspace</kbd> or <kbd>Ctrl+↑</kbd></td><td><kbd>⌘↑</kbd></td><td>Parent folder</td></tr>
+      <tr><td><kbd>Tab</kbd></td><td><kbd>Tab</kbd></td><td>Switch pane</td></tr>
+      <tr><td><kbd>Ctrl+A</kbd></td><td><kbd>⌘A</kbd></td><td>Select all</td></tr>
+      <tr><td><kbd>Ctrl+R</kbd></td><td><kbd>⌘R</kbd></td><td>Refresh</td></tr>
+      <tr><td><kbd>Ctrl+B</kbd></td><td><kbd>⌘B</kbd></td><td>Bookmark this folder</td></tr>
+      <tr><td><kbd>Ctrl+S</kbd></td><td><kbd>⌘S</kbd></td><td>Synchronize folders</td></tr>
+      <tr><td><kbd>Ctrl+N</kbd> / <kbd>Ctrl+D</kbd></td><td><kbd>⌘N</kbd> / <kbd>⌘D</kbd></td><td>New session / disconnect</td></tr>
+    </table></div>
+  </section>
+
+  <footer>
+    ezscp is written in Rust and released into the public domain under <a href="https://github.com/penpapertech/ezscp/blob/main/LICENSE">The Unlicense</a> — use it however you like.<br>
+    <a href="https://github.com/penpapertech/ezscp">github.com/penpapertech/ezscp</a>
+  </footer>
+</div>
+</body>
+</html>
