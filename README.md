@@ -76,3 +76,7 @@ To build the app yourself on a Mac: `./macos/make-app.sh` (writes
 Settings live in the platform config directory (`~/.config/ezscp/config.json`
 on Linux, `~/Library/Application Support/ezscp` on macOS,
 `%APPDATA%\ezscp` on Windows).
+
+## License
+
+Public domain ([The Unlicense](LICENSE)): use, copy, change or sell it however you like, no credit needed.
