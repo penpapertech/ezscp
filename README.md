@@ -21,6 +21,9 @@ Left pane: this computer. Right pane: the server.
   keep the later one, the larger one, or both (the other is saved as
   `name (copy).ext`). Nothing is ever deleted. Recent syncs can be run again
   from a drop-down (Files → Run a recent sync again).
+- Download remote files and folders as one zip file (right-click → Download
+  as zip…, or Files menu), saved to the current local folder or anywhere you
+  pick
 - Transfers keep file modification times and write to a temporary file first,
   so an interrupted copy never destroys the previous version
 - New folder, rename, delete, overwrite confirmation, transfer queue with

@@ -307,6 +307,10 @@ pub fn pane_ui(ui: &mut egui::Ui, pane: &mut Pane, env: &PaneEnv, actions: &mut 
                 actions.push(Action::TransferSelection(side));
                 ui.close();
             }
+            if side == Side::Remote && ui.add_enabled(env.connected, egui::Button::new("📦 Download as zip…")).clicked() {
+                actions.push(Action::DownloadZip);
+                ui.close();
+            }
             if ui.button("✏ Rename").clicked() {
                 actions.push(Action::Rename(side));
                 ui.close();

@@ -75,6 +75,12 @@ pub enum Cmd {
         sources: Vec<String>,
         dest_dir: PathBuf,
     },
+    /// Download files and folders into a single zip file on this computer.
+    DownloadZip {
+        job: Job,
+        sources: Vec<String>,
+        zip_path: PathBuf,
+    },
     /// Walk both folders for a synchronisation preview.
     SyncScan {
         id: u64,
@@ -365,6 +371,19 @@ async fn run(mut rx: mpsc::UnboundedReceiver<Cmd>, itx: mpsc::UnboundedSender<Cm
                     let _guard = lock.lock().await;
                     let mut prog = Prog::new(out.clone(), &job);
                     let result = download(&sftp, sources, dest_dir, &mut prog).await;
+                    out.send(Event::JobDone { id: job.id, local_changed: true, remote_changed: false, result: result.map_err(|e| format!("{e:#}")) });
+                });
+            }
+            Cmd::DownloadZip { job, sources, zip_path } => {
+                let Some(c) = &conn else {
+                    out.send(Event::JobDone { id: job.id, local_changed: true, remote_changed: false, result: Err("Not connected".into()) });
+                    continue;
+                };
+                let (sftp, out, lock) = (c.sftp.clone(), out.clone(), xfer_lock.clone());
+                tokio::spawn(async move {
+                    let _guard = lock.lock().await;
+                    let mut prog = Prog::new(out.clone(), &job);
+                    let result = download_zip(&sftp, sources, zip_path, &mut prog).await;
                     out.send(Event::JobDone { id: job.id, local_changed: true, remote_changed: false, result: result.map_err(|e| format!("{e:#}")) });
                 });
             }
@@ -1099,4 +1118,146 @@ async fn sync_run(sftp: &SftpSession, local_root: PathBuf, remote_root: String, 
         }
         Err(anyhow!(text))
     }
+}
+
+// ---------------------------------------------------------------- zip
+
+struct ZipItem {
+    /// Path inside the archive, `/`-separated.
+    name: String,
+    remote: String,
+    is_dir: bool,
+    size: u64,
+    mtime: Option<u32>,
+    perms: Option<u32>,
+}
+
+type Zip = zip::ZipWriter<std::io::BufWriter<std::fs::File>>;
+
+fn zip_time(mtime: Option<u32>) -> zip::DateTime {
+    use chrono::{Datelike, TimeZone, Timelike};
+    mtime
+        .and_then(|m| chrono::Local.timestamp_opt(m.into(), 0).single())
+        .and_then(|t| {
+            zip::DateTime::from_date_and_time(t.year() as u16, t.month() as u8, t.day() as u8, t.hour() as u8, t.minute() as u8, t.second() as u8).ok()
+        })
+        .unwrap_or_default()
+}
+
+async fn download_zip(sftp: &SftpSession, sources: Vec<String>, zip_path: PathBuf, prog: &mut Prog) -> Result<String> {
+    // Scan first so the total size is known.
+    let mut items: Vec<ZipItem> = Vec::new();
+    let mut skipped = 0usize;
+    let mut stack: Vec<(String, String, bool)> = Vec::new();
+    for src in sources.iter().rev() {
+        let name = remote_name(src).to_string();
+        if !safe_name(&name) {
+            bail!("refusing unsafe file name {name:?}");
+        }
+        stack.push((src.clone(), name, true));
+    }
+    prog.out.send(Event::Progress { id: prog.id, file: "Scanning…".into(), done: 0, total: 0 });
+    while let Some((remote, name, top)) = stack.pop() {
+        prog.check()?;
+        let mut md = sftp.symlink_metadata(remote.as_str()).await.with_context(|| format!("cannot read {remote}"))?;
+        if md.file_type().is_symlink() {
+            match sftp.metadata(remote.as_str()).await {
+                // Only follow links to folders that were picked explicitly.
+                Ok(t) if !(t.file_type().is_dir() && !top) => md = t,
+                _ => {
+                    skipped += 1;
+                    continue;
+                }
+            }
+        }
+        let ft = md.file_type();
+        if ft.is_dir() {
+            let mut children: Vec<String> = Vec::new();
+            for e in sftp.read_dir(remote.as_str()).await.with_context(|| format!("cannot read {remote}"))? {
+                let n = e.file_name();
+                if n == "." || n == ".." {
+                    continue;
+                }
+                if !safe_name(&n) {
+                    skipped += 1;
+                    continue;
+                }
+                children.push(n);
+            }
+            children.sort();
+            for n in children.into_iter().rev() {
+                stack.push((join_remote(&remote, &n), format!("{name}/{n}"), false));
+            }
+            items.push(ZipItem { name, remote, is_dir: true, size: 0, mtime: md.mtime, perms: md.permissions });
+        } else if ft.is_file() {
+            let size = md.size.unwrap_or(0);
+            prog.total += size;
+            items.push(ZipItem { name, remote, is_dir: false, size, mtime: md.mtime, perms: md.permissions });
+        } else {
+            skipped += 1;
+        }
+    }
+
+    let file_name = zip_path.file_name().ok_or_else(|| anyhow!("bad zip path {}", zip_path.display()))?.to_string_lossy().into_owned();
+    let tmp = zip_path.with_file_name(part_name(&file_name));
+    let file = std::fs::File::create(&tmp).with_context(|| format!("cannot create {}", tmp.display()))?;
+    let mut zip: Zip = zip::ZipWriter::new(std::io::BufWriter::new(file));
+    let written = write_zip(sftp, &items, &mut zip, prog).await;
+    let finished = written.and_then(|n| {
+        let mut w = zip.finish()?;
+        std::io::Write::flush(&mut w)?;
+        Ok(n)
+    });
+    let n = match finished {
+        Ok(n) => n,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+    };
+    if let Err(e) = std::fs::rename(&tmp, &zip_path) {
+        let _ = std::fs::remove_file(&tmp);
+        bail!("cannot write {}: {e}", zip_path.display());
+    }
+    prog.report("", true);
+    let mut msg = format!("Saved {n} file(s), {} into {}", crate::util::human_size(prog.done), zip_path.display());
+    if skipped > 0 {
+        msg.push_str(&format!(" — skipped {skipped} link(s)/special file(s)"));
+    }
+    Ok(msg)
+}
+
+async fn write_zip(sftp: &SftpSession, items: &[ZipItem], zip: &mut Zip, prog: &mut Prog) -> Result<usize> {
+    use zip::write::SimpleFileOptions;
+    let mut buf = vec![0u8; BUF];
+    let mut n = 0;
+    for it in items {
+        prog.check()?;
+        let mut opts = SimpleFileOptions::default().last_modified_time(zip_time(it.mtime));
+        if let Some(p) = it.perms {
+            opts = opts.unix_permissions(p & 0o777);
+        }
+        if it.is_dir {
+            zip.add_directory(it.name.as_str(), opts)?;
+            continue;
+        }
+        let opts = opts.compression_method(zip::CompressionMethod::Deflated).large_file(it.size >= u32::MAX as u64);
+        zip.start_file(it.name.as_str(), opts)?;
+        let label = remote_name(&it.remote).to_string();
+        let mut src = sftp.open(it.remote.as_str()).await.with_context(|| format!("cannot open remote file {}", it.remote))?;
+        prog.report(&label, true);
+        loop {
+            prog.check()?;
+            let k = src.read(&mut buf).await?;
+            if k == 0 {
+                break;
+            }
+            // Compressing and writing to disk is blocking work.
+            tokio::task::block_in_place(|| std::io::Write::write_all(zip, &buf[..k]))?;
+            prog.done += k as u64;
+            prog.report(&label, false);
+        }
+        n += 1;
+    }
+    Ok(n)
 }

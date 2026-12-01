@@ -33,6 +33,8 @@ pub enum Action {
     /// Open the synchronise dialog, optionally pre-filled from a recent sync
     /// (index into `cfg.recent_syncs`) and compared straight away.
     ShowSync(Option<usize>),
+    /// Download the remote selection as one zip file.
+    DownloadZip,
 }
 
 #[derive(PartialEq)]
@@ -102,6 +104,20 @@ pub struct App {
     focus: Side,
     sync: Option<SyncUi>,
     next_scan: u64,
+    zip: Option<ZipUi>,
+}
+
+struct ZipUi {
+    /// Remote folder the names are in.
+    src_dir: String,
+    names: Vec<String>,
+    file_name: String,
+    /// Save into the local pane's folder, or into `other_dir`.
+    to_current: bool,
+    other_dir: String,
+    error: Option<String>,
+    /// Pending native "Save as" dialog running on another thread.
+    browse: Option<std::sync::mpsc::Receiver<Option<PathBuf>>>,
 }
 
 enum SyncStage {
@@ -155,6 +171,7 @@ impl App {
             focus: Side::Local,
             sync: None,
             next_scan: 1,
+            zip: None,
             cfg,
         };
         app.go_local(start);
@@ -315,6 +332,7 @@ impl App {
                     self.remote_pane = Pane::new(Side::Remote);
                     self.focus = Side::Local;
                     self.sync = None;
+                    self.zip = None;
                     self.status = why;
                 }
                 Event::Listing { requested, result } => {
@@ -679,6 +697,7 @@ impl App {
                 self.login.error = None;
             }
             Action::ShowSync(recent) => self.open_sync(recent),
+            Action::DownloadZip => self.open_zip(),
             Action::Disconnect => {
                 if self.conn != ConnState::Disconnected {
                     for j in &self.jobs {
@@ -709,7 +728,7 @@ impl App {
     }
 
     fn modal_open(&self) -> bool {
-        self.login.open || self.dialog.is_some() || self.host_key.is_some() || self.sync.is_some()
+        self.login.open || self.dialog.is_some() || self.host_key.is_some() || self.sync.is_some() || self.zip.is_some()
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
@@ -821,6 +840,9 @@ impl App {
                     }
                     if ui.add(egui::Button::new("Delete").shortcut_text(keys("F8 / Del", "Cmd+Backspace"))).clicked() {
                         actions.push(Action::Delete(side));
+                    }
+                    if ui.add_enabled(connected, egui::Button::new("Download as zip…")).on_hover_text("Download the selected remote files and folders into one zip file").clicked() {
+                        actions.push(Action::DownloadZip);
                     }
                     ui.separator();
                     if ui.add_enabled(connected, egui::Button::new("Synchronize folders…").shortcut_text(keys("Ctrl+S", "Cmd+S"))).clicked() {
@@ -1202,6 +1224,181 @@ impl App {
 
 /// Narrowest a pane may get: enough for the toolbar buttons and the start
 /// of the file names.
+// ------------------------------------------------------------ zip download
+
+/// `photos` -> `photos.zip`, `report.txt` -> `report.zip`.
+fn zip_name_for(name: &str, is_dir: bool) -> String {
+    let stem = match name.rfind('.') {
+        Some(i) if i > 0 && !is_dir => &name[..i],
+        _ => name,
+    };
+    format!("{stem}.zip")
+}
+
+impl App {
+    fn open_zip(&mut self) {
+        if !self.connected() {
+            self.status = "Connect to a server first".into();
+            return;
+        }
+        let names = self.remote_pane.selected_names();
+        if names.is_empty() {
+            self.status = "Select remote files or folders to download as zip".into();
+            return;
+        }
+        let src_dir = self.remote_pane.path.clone();
+        let file_name = match names.as_slice() {
+            [one] => {
+                let is_dir = self.remote_pane.all.iter().any(|e| &e.name == one && e.is_dir);
+                zip_name_for(one, is_dir)
+            }
+            _ => {
+                let folder = src_dir.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+                zip_name_for(if folder.is_empty() { "download" } else { folder }, true)
+            }
+        };
+        self.zip = Some(ZipUi { src_dir, names, file_name, to_current: true, other_dir: self.local.path.clone(), error: None, browse: None });
+    }
+
+    fn zip_ui(&mut self, ctx: &egui::Context) {
+        let local_cwd = self.local.path.clone();
+        let Some(z) = &mut self.zip else { return };
+        if let Some(rx) = &z.browse {
+            match rx.try_recv() {
+                Ok(picked) => {
+                    z.browse = None;
+                    if let Some(p) = picked {
+                        if let Some(dir) = p.parent() {
+                            z.other_dir = dir.to_string_lossy().into_owned();
+                        }
+                        if let Some(n) = p.file_name() {
+                            z.file_name = n.to_string_lossy().into_owned();
+                        }
+                        z.to_current = false;
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => z.browse = None,
+            }
+        }
+        let (mut go, mut close) = (false, false);
+        egui::Modal::new(egui::Id::new("zip")).show(ctx, |ui| {
+            ui.set_width(560.0);
+            ui.heading("Download as zip");
+            ui.add_space(6.0);
+            let what = match z.names.as_slice() {
+                [one] => one.clone(),
+                many => format!("{} items", many.len()),
+            };
+            ui.label(RichText::new(format!("{what} from {}", z.src_dir)).weak());
+            ui.add_space(6.0);
+            egui::Grid::new("zip_form").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
+                ui.label("Zip file name");
+                let r = ui.add(egui::TextEdit::singleline(&mut z.file_name).desired_width(420.0));
+                if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    go = true;
+                }
+                ui.end_row();
+                ui.label("Save to");
+                ui.vertical(|ui| {
+                    ui.radio_value(&mut z.to_current, true, format!("Current local folder:  {}", short_path(&local_cwd)))
+                        .on_hover_text(local_cwd.as_str());
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut z.to_current, false, "Another folder:");
+                        let r = ui.add_enabled(!z.to_current, egui::TextEdit::singleline(&mut z.other_dir).desired_width(230.0));
+                        if r.clicked() {
+                            z.to_current = false;
+                        }
+                        if z.browse.is_some() {
+                            ui.spinner();
+                        } else if ui.button("Browse…").clicked() {
+                            let start = if z.other_dir.trim().is_empty() { local_cwd.clone() } else { z.other_dir.clone() };
+                            let dialog = rfd::FileDialog::new()
+                                .set_title("Save zip file")
+                                .set_directory(&start)
+                                .set_file_name(&z.file_name)
+                                .add_filter("Zip archive", &["zip"]);
+                            let (tx, rx) = std::sync::mpsc::channel();
+                            if cfg!(target_os = "macos") {
+                                // macOS requires dialogs on the main thread; it runs its own loop.
+                                let _ = tx.send(dialog.save_file());
+                            } else {
+                                // Elsewhere the dialog may wait on a desktop service, so keep the UI responsive.
+                                let ctx2 = ui.ctx().clone();
+                                std::thread::spawn(move || {
+                                    let _ = tx.send(dialog.save_file());
+                                    ctx2.request_repaint();
+                                });
+                            }
+                            z.browse = Some(rx);
+                        }
+                    });
+                });
+                ui.end_row();
+            });
+            let dir = if z.to_current { local_cwd.clone() } else { z.other_dir.trim().to_string() };
+            let target = std::path::Path::new(&dir).join(z.file_name.trim());
+            if !z.file_name.trim().is_empty() && target.exists() {
+                ui.add_space(4.0);
+                ui.colored_label(ui.visuals().warn_fg_color, format!("⚠ {} already exists there and will be replaced.", z.file_name.trim()));
+            }
+            if let Some(e) = &z.error {
+                ui.add_space(4.0);
+                ui.colored_label(ui.visuals().error_fg_color, e.as_str());
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Download").clicked() {
+                    go = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    close = true;
+                }
+            });
+        });
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            close = true;
+        }
+        if go {
+            self.start_zip();
+        } else if close {
+            self.zip = None;
+        }
+    }
+
+    fn start_zip(&mut self) {
+        let local_cwd = self.local.path.clone();
+        let Some(z) = &mut self.zip else { return };
+        let mut name = z.file_name.trim().to_string();
+        if !util::valid_name(&name) {
+            z.error = Some("Enter a file name without slashes.".into());
+            return;
+        }
+        if !name.to_lowercase().ends_with(".zip") {
+            name.push_str(".zip");
+        }
+        let dir = if z.to_current { local_cwd } else { crate::remote::expand_tilde(z.other_dir.trim()).to_string_lossy().into_owned() };
+        if !std::path::Path::new(&dir).is_dir() {
+            z.error = Some(format!("Folder {dir} does not exist."));
+            return;
+        }
+        let Some(z) = self.zip.take() else { return };
+        let zip_path = std::path::Path::new(&dir).join(&name);
+        let job = Job { id: self.next_job, cancel: Arc::new(AtomicBool::new(false)) };
+        self.next_job += 1;
+        self.jobs.push(JobUi {
+            id: job.id,
+            label: format!("Zip: {name} in {dir}"),
+            file: "Queued".into(),
+            done: 0,
+            total: 0,
+            cancel: job.cancel.clone(),
+        });
+        let sources = z.names.iter().map(|n| join_remote(&z.src_dir, n)).collect();
+        self.remote.send(Cmd::DownloadZip { job, sources, zip_path });
+    }
+}
+
 // ------------------------------------------------------------ synchronise
 
 fn recent_label(r: &RecentSync) -> String {
@@ -1798,6 +1995,7 @@ impl eframe::App for App {
         self.dialog_ui(&ctx);
         self.host_key_ui(&ctx);
         self.sync_ui(&ctx);
+        self.zip_ui(&ctx);
 
         for a in actions {
             self.apply(a);
