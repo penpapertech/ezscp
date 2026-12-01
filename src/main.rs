@@ -5,6 +5,7 @@ mod app;
 mod config;
 mod pane;
 mod remote;
+mod sync;
 mod util;
 
 /// `ezscp [user@host[:port]]` pre-fills the login dialog.

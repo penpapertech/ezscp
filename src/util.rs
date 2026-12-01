@@ -101,3 +101,9 @@ pub fn local_join(dir: &str, name: &str) -> String {
 pub fn valid_name(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains('/') && !name.contains('\\')
 }
+
+/// Path as a string, without the Windows verbatim prefix that canonicalize() adds.
+pub fn clean_local(p: std::path::PathBuf) -> String {
+    let s = p.to_string_lossy().into_owned();
+    s.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(s)
+}

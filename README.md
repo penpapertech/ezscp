@@ -16,6 +16,13 @@ Left pane: this computer. Right pane: the server.
 - Drag files and folders between the panes (drop on a folder to copy into it),
   or drop files from your desktop onto the window to upload
 - Per-pane folder bookmarks (remote bookmarks are remembered per host)
+- Synchronize a local and a remote folder (both ways or one way): preview
+  every change first; for files that differ on both sides choose per file to
+  keep the later one, the larger one, or both (the other is saved as
+  `name (copy).ext`). Nothing is ever deleted. Recent syncs can be run again
+  from a drop-down (Files → Run a recent sync again).
+- Transfers keep file modification times and write to a temporary file first,
+  so an interrupted copy never destroys the previous version
 - New folder, rename, delete, overwrite confirmation, transfer queue with
   progress and cancel
 
@@ -59,6 +66,7 @@ To build the app yourself on a Mac: `./macos/make-app.sh` (writes
 | Ctrl+A, Ctrl/Shift+click | Cmd+A, Cmd/Shift+click | Select all / multi-select |
 | Ctrl+R | Cmd+R | Refresh |
 | Ctrl+B | Cmd+B | Bookmark the current folder |
+| Ctrl+S | Cmd+S | Synchronize folders |
 | Ctrl+N / Ctrl+D | Cmd+N / Cmd+D | New session / disconnect |
 | Drag / double-click the divider | same | Resize panes / reset to 50:50 |
 

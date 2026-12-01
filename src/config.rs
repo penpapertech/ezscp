@@ -55,11 +55,48 @@ pub struct Config {
     pub show_hidden: bool,
     /// Width of the local pane as a fraction of the window (0..1).
     pub split: f32,
+    /// Most recent first.
+    pub recent_syncs: Vec<RecentSync>,
+}
+
+/// Which way a folder synchronisation copies files.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SyncDir {
+    #[default]
+    Both,
+    Upload,
+    Download,
+}
+
+/// What to do with a file that exists on both sides but differs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Resolve {
+    /// Keep the later-modified version.
+    #[default]
+    Newer,
+    /// Keep the larger version.
+    Larger,
+    /// Keep the newer version under the name and save the other as "name (copy)".
+    KeepBoth,
+    Skip,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct RecentSync {
+    /// `Site::address()` of the server.
+    pub host: String,
+    pub local: String,
+    pub remote: String,
+    pub direction: SyncDir,
+    pub resolve: Resolve,
+    /// Unix time of the last run.
+    pub when: i64,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { sites: Vec::new(), local_bookmarks: Vec::new(), remote_bookmarks: Vec::new(), show_hidden: false, split: 0.5 }
+        Config { sites: Vec::new(), local_bookmarks: Vec::new(), remote_bookmarks: Vec::new(), show_hidden: false, split: 0.5, recent_syncs: Vec::new() }
     }
 }
 

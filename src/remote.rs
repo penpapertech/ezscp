@@ -18,6 +18,8 @@ use russh_sftp::client::SftpSession;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
+use crate::sync;
+
 #[derive(Clone, Debug)]
 pub struct Entry {
     pub name: String,
@@ -73,6 +75,19 @@ pub enum Cmd {
         sources: Vec<String>,
         dest_dir: PathBuf,
     },
+    /// Walk both folders for a synchronisation preview.
+    SyncScan {
+        id: u64,
+        local: String,
+        remote: String,
+        cancel: Arc<AtomicBool>,
+    },
+    SyncRun {
+        job: Job,
+        local_root: String,
+        remote_root: String,
+        ops: Vec<sync::Op>,
+    },
     #[doc(hidden)]
     ConnectDone(u64, Result<Box<Conn>, String>),
 }
@@ -105,8 +120,14 @@ pub enum Event {
     },
     JobDone {
         id: u64,
-        upload: bool,
+        /// Which panes may have changed and need a refresh.
+        local_changed: bool,
+        remote_changed: bool,
         result: Result<String, String>,
+    },
+    SyncScanned {
+        id: u64,
+        result: Result<sync::Scan, String>,
     },
 }
 
@@ -323,7 +344,7 @@ async fn run(mut rx: mpsc::UnboundedReceiver<Cmd>, itx: mpsc::UnboundedSender<Cm
             }
             Cmd::Upload { job, sources, dest_dir } => {
                 let Some(c) = &conn else {
-                    out.send(Event::JobDone { id: job.id, upload: true, result: Err("Not connected".into()) });
+                    out.send(Event::JobDone { id: job.id, local_changed: false, remote_changed: true, result: Err("Not connected".into()) });
                     continue;
                 };
                 let (sftp, out, lock) = (c.sftp.clone(), out.clone(), xfer_lock.clone());
@@ -331,12 +352,12 @@ async fn run(mut rx: mpsc::UnboundedReceiver<Cmd>, itx: mpsc::UnboundedSender<Cm
                     let _guard = lock.lock().await;
                     let mut prog = Prog::new(out.clone(), &job);
                     let result = upload(&sftp, sources, dest_dir, &mut prog).await;
-                    out.send(Event::JobDone { id: job.id, upload: true, result: result.map_err(|e| format!("{e:#}")) });
+                    out.send(Event::JobDone { id: job.id, local_changed: false, remote_changed: true, result: result.map_err(|e| format!("{e:#}")) });
                 });
             }
             Cmd::Download { job, sources, dest_dir } => {
                 let Some(c) = &conn else {
-                    out.send(Event::JobDone { id: job.id, upload: false, result: Err("Not connected".into()) });
+                    out.send(Event::JobDone { id: job.id, local_changed: true, remote_changed: false, result: Err("Not connected".into()) });
                     continue;
                 };
                 let (sftp, out, lock) = (c.sftp.clone(), out.clone(), xfer_lock.clone());
@@ -344,7 +365,31 @@ async fn run(mut rx: mpsc::UnboundedReceiver<Cmd>, itx: mpsc::UnboundedSender<Cm
                     let _guard = lock.lock().await;
                     let mut prog = Prog::new(out.clone(), &job);
                     let result = download(&sftp, sources, dest_dir, &mut prog).await;
-                    out.send(Event::JobDone { id: job.id, upload: false, result: result.map_err(|e| format!("{e:#}")) });
+                    out.send(Event::JobDone { id: job.id, local_changed: true, remote_changed: false, result: result.map_err(|e| format!("{e:#}")) });
+                });
+            }
+            Cmd::SyncScan { id, local, remote, cancel } => {
+                let Some(c) = &conn else {
+                    out.send(Event::SyncScanned { id, result: Err("Not connected".into()) });
+                    continue;
+                };
+                let (sftp, out) = (c.sftp.clone(), out.clone());
+                tokio::spawn(async move {
+                    let result = sync_scan(&sftp, &local, &remote, &cancel, &out).await.map_err(|e| format!("{e:#}"));
+                    out.send(Event::SyncScanned { id, result });
+                });
+            }
+            Cmd::SyncRun { job, local_root, remote_root, ops } => {
+                let Some(c) = &conn else {
+                    out.send(Event::JobDone { id: job.id, local_changed: true, remote_changed: true, result: Err("Not connected".into()) });
+                    continue;
+                };
+                let (sftp, out, lock) = (c.sftp.clone(), out.clone(), xfer_lock.clone());
+                tokio::spawn(async move {
+                    let _guard = lock.lock().await;
+                    let mut prog = Prog::new(out.clone(), &job);
+                    let result = sync_run(&sftp, PathBuf::from(local_root), remote_root, ops, &mut prog).await;
+                    out.send(Event::JobDone { id: job.id, local_changed: true, remote_changed: true, result: result.map_err(|e| format!("{e:#}")) });
                 });
             }
         }
@@ -732,14 +777,7 @@ async fn upload(sftp: &SftpSession, sources: Vec<PathBuf>, dest_dir: String, pro
     for (local, remote, _) in files {
         prog.check()?;
         let label = remote_name(&remote).to_string();
-        let mut src = tokio::fs::File::open(&local).await.with_context(|| format!("cannot open {}", local.display()))?;
-        let mut dst = sftp.create(remote.as_str()).await.with_context(|| format!("cannot create remote file {remote}"))?;
-        if let Err(e) = copy(&mut src, &mut dst, &label, prog).await {
-            drop(dst);
-            // Don't leave a truncated file behind.
-            let _ = sftp.remove_file(remote.as_str()).await;
-            return Err(e.context(format!("uploading {label}")));
-        }
+        put_file(sftp, &local, &remote, &label, prog).await?;
     }
     prog.report("", true);
     Ok(summary("Uploaded", n, prog.done, skipped))
@@ -747,7 +785,7 @@ async fn upload(sftp: &SftpSession, sources: Vec<PathBuf>, dest_dir: String, pro
 
 async fn download(sftp: &SftpSession, sources: Vec<String>, dest_dir: PathBuf, prog: &mut Prog) -> Result<String> {
     let mut dirs: Vec<PathBuf> = Vec::new();
-    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    let mut files: Vec<(String, PathBuf, Option<u32>)> = Vec::new();
     let mut skipped = 0usize;
     let mut stack: Vec<(String, PathBuf, bool)> = Vec::new();
     for src in sources {
@@ -795,7 +833,7 @@ async fn download(sftp: &SftpSession, sources: Vec<String>, dest_dir: PathBuf, p
             }
         } else if ft.is_file() {
             prog.total += md.size.unwrap_or(0);
-            files.push((remote, local));
+            files.push((remote, local, md.mtime));
         } else {
             skipped += 1;
         }
@@ -806,16 +844,10 @@ async fn download(sftp: &SftpSession, sources: Vec<String>, dest_dir: PathBuf, p
     }
 
     let n = files.len();
-    for (remote, local) in files {
+    for (remote, local, mtime) in files {
         prog.check()?;
         let label = remote_name(&remote).to_string();
-        let mut src = sftp.open(remote.as_str()).await.with_context(|| format!("cannot open remote file {remote}"))?;
-        let mut dst = tokio::fs::File::create(&local).await.with_context(|| format!("cannot create {}", local.display()))?;
-        if let Err(e) = copy(&mut src, &mut dst, &label, prog).await {
-            drop(dst);
-            let _ = tokio::fs::remove_file(&local).await;
-            return Err(e.context(format!("downloading {label}")));
-        }
+        get_file(sftp, &remote, &local, mtime, &label, prog).await?;
     }
     prog.report("", true);
     Ok(summary("Downloaded", n, prog.done, skipped))
@@ -827,4 +859,244 @@ fn summary(verb: &str, files: usize, bytes: u64, skipped: usize) -> String {
         s.push_str(&format!(" — skipped {skipped} link(s)/special file(s)"));
     }
     s
+}
+
+/// Name of the temporary file a transfer writes before renaming it into place,
+/// so an interrupted transfer never destroys the previous version.
+fn part_name(name: &str) -> String {
+    format!(".{name}.ezscp-part")
+}
+
+fn mtime_secs(md: &std::fs::Metadata) -> Option<i64> {
+    let t = md.modified().ok()?;
+    Some(match t.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => d.as_secs() as i64,
+        Err(e) => -(e.duration().as_secs() as i64),
+    })
+}
+
+/// Upload one file, keeping its modification time.
+async fn put_file(sftp: &SftpSession, local: &std::path::Path, remote: &str, label: &str, prog: &mut Prog) -> Result<()> {
+    let tmp = join_remote(&remote_parent(remote), &part_name(remote_name(remote)));
+    let mut src = tokio::fs::File::open(local).await.with_context(|| format!("cannot open {}", local.display()))?;
+    let mtime = src.metadata().await.ok().as_ref().and_then(mtime_secs);
+    let mut dst = sftp.create(tmp.as_str()).await.with_context(|| format!("cannot create remote file {tmp}"))?;
+    if let Err(e) = copy(&mut src, &mut dst, label, prog).await {
+        drop(dst);
+        let _ = sftp.remove_file(tmp.as_str()).await;
+        return Err(e.context(format!("uploading {label}")));
+    }
+    drop(dst);
+    if let Some(m) = mtime.and_then(|m| u32::try_from(m).ok()) {
+        let attrs = russh_sftp::protocol::FileAttributes { atime: Some(m), mtime: Some(m), ..Default::default() };
+        let _ = sftp.set_metadata(tmp.as_str(), attrs).await;
+    }
+    // SFTP v3 rename refuses to replace a file, so remove the old one first.
+    if sftp.rename(tmp.as_str(), remote).await.is_err() {
+        let _ = sftp.remove_file(remote).await;
+        if let Err(e) = sftp.rename(tmp.as_str(), remote).await {
+            let _ = sftp.remove_file(tmp.as_str()).await;
+            bail!("cannot replace remote file {remote}: {e}");
+        }
+    }
+    Ok(())
+}
+
+/// Download one file, keeping its modification time.
+async fn get_file(sftp: &SftpSession, remote: &str, local: &std::path::Path, mtime: Option<u32>, label: &str, prog: &mut Prog) -> Result<()> {
+    let name = local.file_name().ok_or_else(|| anyhow!("bad local path {}", local.display()))?.to_string_lossy();
+    let tmp = local.with_file_name(part_name(&name));
+    let mut src = sftp.open(remote).await.with_context(|| format!("cannot open remote file {remote}"))?;
+    let mut dst = tokio::fs::File::create(&tmp).await.with_context(|| format!("cannot create {}", tmp.display()))?;
+    if let Err(e) = copy(&mut src, &mut dst, label, prog).await {
+        drop(dst);
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(e.context(format!("downloading {label}")));
+    }
+    let dst = dst.into_std().await;
+    if let Some(m) = mtime {
+        let _ = dst.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(m.into()));
+    }
+    drop(dst);
+    // rename() replaces an existing file atomically (also on Windows).
+    if let Err(e) = tokio::fs::rename(&tmp, local).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        bail!("cannot replace {}: {e}", local.display());
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- sync
+
+fn local_rel(root: &std::path::Path, rel: &str) -> PathBuf {
+    rel.split('/').fold(root.to_path_buf(), |p, c| p.join(c))
+}
+
+fn scan_local(root: &std::path::Path, cancel: &AtomicBool, out: &Out) -> Result<(sync::Tree, usize)> {
+    let mut tree = sync::Tree::default();
+    let mut skipped = 0;
+    let mut stack = vec![String::new()];
+    let mut n = 0usize;
+    while let Some(rel) = stack.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            bail!("cancelled");
+        }
+        let dir = if rel.is_empty() { root.to_path_buf() } else { local_rel(root, &rel) };
+        for e in std::fs::read_dir(&dir).with_context(|| format!("cannot read {}", dir.display()))? {
+            let e = e?;
+            let Some(name) = e.file_name().to_str().map(str::to_string) else {
+                skipped += 1;
+                continue;
+            };
+            if name.ends_with(".ezscp-part") {
+                continue;
+            }
+            let child = if rel.is_empty() { name } else { format!("{rel}/{name}") };
+            // symlink_metadata: links are skipped, never followed.
+            let md = e.path().symlink_metadata()?;
+            if md.is_dir() {
+                tree.dirs.insert(child.clone());
+                stack.push(child);
+            } else if md.is_file() {
+                tree.files.insert(child, sync::Stat { size: md.len(), mtime: mtime_secs(&md).unwrap_or(0) });
+            } else {
+                skipped += 1;
+            }
+            n += 1;
+            if n % 500 == 0 {
+                out.status(format!("Scanning local folder… {n} items"));
+            }
+        }
+    }
+    Ok((tree, skipped))
+}
+
+async fn scan_remote(sftp: &SftpSession, root: &str, cancel: &AtomicBool, out: &Out) -> Result<(sync::Tree, usize)> {
+    let mut tree = sync::Tree::default();
+    let mut skipped = 0;
+    let mut stack = vec![String::new()];
+    let mut n = 0usize;
+    while let Some(rel) = stack.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            bail!("cancelled");
+        }
+        let dir = if rel.is_empty() { root.to_string() } else { join_remote(root, &rel) };
+        for e in sftp.read_dir(dir.as_str()).await.with_context(|| format!("cannot read {dir}"))? {
+            let name = e.file_name();
+            if name == "." || name == ".." || name.ends_with(".ezscp-part") {
+                continue;
+            }
+            if !safe_name(&name) {
+                skipped += 1;
+                continue;
+            }
+            let child = if rel.is_empty() { name } else { format!("{rel}/{name}") };
+            // read_dir reports lstat data: links show up as links and are skipped.
+            let md = e.metadata();
+            let ft = md.file_type();
+            if ft.is_dir() {
+                tree.dirs.insert(child.clone());
+                stack.push(child);
+            } else if ft.is_file() {
+                tree.files.insert(child, sync::Stat { size: md.size.unwrap_or(0), mtime: md.mtime.map_or(0, i64::from) });
+            } else {
+                skipped += 1;
+            }
+            n += 1;
+            if n % 500 == 0 {
+                out.status(format!("Scanning remote folder… {n} items"));
+            }
+        }
+    }
+    Ok((tree, skipped))
+}
+
+async fn sync_scan(sftp: &SftpSession, local: &str, remote: &str, cancel: &Arc<AtomicBool>, out: &Out) -> Result<sync::Scan> {
+    let local_root = crate::util::clean_local(std::fs::canonicalize(expand_tilde(local)).with_context(|| format!("cannot open local folder {local}"))?);
+    let remote_root = sftp.canonicalize(remote).await.with_context(|| format!("cannot open remote folder {remote}"))?;
+    if !sftp.metadata(remote_root.as_str()).await?.file_type().is_dir() {
+        bail!("{remote_root} is not a folder");
+    }
+    out.status("Scanning local folder…");
+    let (root, c, o) = (PathBuf::from(&local_root), cancel.clone(), out.clone());
+    let (ltree, lskip) = tokio::task::spawn_blocking(move || scan_local(&root, &c, &o)).await??;
+    out.status("Scanning remote folder…");
+    let (rtree, rskip) = scan_remote(sftp, &remote_root, cancel, out).await?;
+    out.status("Compared folders");
+    Ok(sync::Scan { local_root, remote_root, local: ltree, remote: rtree, skipped: lskip + rskip })
+}
+
+async fn sync_run(sftp: &SftpSession, local_root: PathBuf, remote_root: String, ops: Vec<sync::Op>, prog: &mut Prog) -> Result<String> {
+    use sync::Op;
+    prog.total = ops.iter().map(Op::size).sum();
+    let (mut up, mut down, mut copies) = (0usize, 0usize, 0usize);
+    let mut failed: Vec<String> = Vec::new();
+    for op in ops {
+        prog.check()?;
+        let r: Result<()> = async {
+            match &op {
+                Op::MkdirLocal(rel) => Ok(tokio::fs::create_dir_all(local_rel(&local_root, rel)).await?),
+                Op::MkdirRemote(rel) => {
+                    let p = join_remote(&remote_root, rel);
+                    if sftp.create_dir(p.as_str()).await.is_err() && !sftp.metadata(p.as_str()).await.is_ok_and(|m| m.file_type().is_dir()) {
+                        bail!("cannot create remote folder {p}");
+                    }
+                    Ok(())
+                }
+                Op::Upload { rel, .. } => {
+                    put_file(sftp, &local_rel(&local_root, rel), &join_remote(&remote_root, rel), rel, prog).await?;
+                    up += 1;
+                    Ok(())
+                }
+                Op::Download { rel, .. } => {
+                    let remote = join_remote(&remote_root, rel);
+                    let mtime = sftp.metadata(remote.as_str()).await?.mtime;
+                    get_file(sftp, &remote, &local_rel(&local_root, rel), mtime, rel, prog).await?;
+                    down += 1;
+                    Ok(())
+                }
+                Op::RenameLocal { from, to } => {
+                    let to = local_rel(&local_root, to);
+                    if tokio::fs::symlink_metadata(&to).await.is_ok() {
+                        bail!("{} already exists", to.display());
+                    }
+                    tokio::fs::rename(local_rel(&local_root, from), &to).await?;
+                    copies += 1;
+                    Ok(())
+                }
+                Op::RenameRemote { from, to } => {
+                    sftp.rename(join_remote(&remote_root, from), join_remote(&remote_root, to)).await?;
+                    copies += 1;
+                    Ok(())
+                }
+            }
+        }
+        .await;
+        if let Err(e) = r {
+            prog.check()?;
+            let what = match &op {
+                Op::MkdirLocal(p) | Op::MkdirRemote(p) => p,
+                Op::Upload { rel, .. } | Op::Download { rel, .. } => rel,
+                Op::RenameLocal { from, .. } | Op::RenameRemote { from, .. } => from,
+            };
+            failed.push(format!("{what}: {e:#}"));
+        }
+    }
+    prog.report("", true);
+    let mut msg = format!("Sync finished: {up} uploaded, {down} downloaded");
+    if copies > 0 {
+        msg.push_str(&format!(", {copies} kept as copies"));
+    }
+    if failed.is_empty() {
+        Ok(msg)
+    } else {
+        let mut text = format!("{msg}, {} failed:\n\n", failed.len());
+        for f in failed.iter().take(10) {
+            text.push_str(&format!("  • {f}\n"));
+        }
+        if failed.len() > 10 {
+            text.push_str("  …\n");
+        }
+        Err(anyhow!(text))
+    }
 }

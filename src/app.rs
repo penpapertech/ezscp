@@ -7,9 +7,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use egui::{Align, Align2, Key, Layout, RichText, Sense};
 use tokio::sync::oneshot;
 
-use crate::config::{Bookmark, Config, Site};
+use crate::config::{Bookmark, Config, RecentSync, Resolve, Site, SyncDir};
 use crate::pane::{Pane, PaneEnv, Side, pane_ui};
 use crate::remote::{Cmd, ConnectParams, Event, HostKeyReply, Job, Remote, join_remote, remote_parent};
+use crate::sync;
 use crate::util;
 
 pub enum Action {
@@ -29,6 +30,9 @@ pub enum Action {
     RemoveBookmark(Side, usize),
     ShowLogin,
     Disconnect,
+    /// Open the synchronise dialog, optionally pre-filled from a recent sync
+    /// (index into `cfg.recent_syncs`) and compared straight away.
+    ShowSync(Option<usize>),
 }
 
 #[derive(PartialEq)]
@@ -96,6 +100,23 @@ pub struct App {
     next_job: u64,
     status: String,
     focus: Side,
+    sync: Option<SyncUi>,
+    next_scan: u64,
+}
+
+enum SyncStage {
+    Setup,
+    Scanning { id: u64, cancel: Arc<AtomicBool> },
+    Preview { scan: sync::Scan, items: Vec<sync::Item>, clashes: usize },
+}
+
+struct SyncUi {
+    local: String,
+    remote: String,
+    dir: SyncDir,
+    rule: Resolve,
+    stage: SyncStage,
+    error: Option<String>,
 }
 
 impl App {
@@ -132,6 +153,8 @@ impl App {
             next_job: 1,
             status: "Ready".into(),
             focus: Side::Local,
+            sync: None,
+            next_scan: 1,
             cfg,
         };
         app.go_local(start);
@@ -170,7 +193,7 @@ impl App {
         let path = if path.is_empty() {
             path
         } else {
-            std::fs::canonicalize(&path).map(|p| clean_local(p)).unwrap_or(path)
+            std::fs::canonicalize(&path).map(util::clean_local).unwrap_or(path)
         };
         match util::list_local(&path) {
             Ok(entries) => {
@@ -291,6 +314,7 @@ impl App {
                     self.host_key = None;
                     self.remote_pane = Pane::new(Side::Remote);
                     self.focus = Side::Local;
+                    self.sync = None;
                     self.status = why;
                 }
                 Event::Listing { requested, result } => {
@@ -324,14 +348,40 @@ impl App {
                         j.total = total;
                     }
                 }
-                Event::JobDone { id, upload, result } => {
+                Event::JobDone { id, local_changed, remote_changed, result } => {
                     self.jobs.retain(|j| j.id != id);
                     match result {
                         Ok(s) => self.status = s,
                         Err(e) if e == "cancelled" || e.ends_with(": cancelled") => self.status = "Transfer cancelled".into(),
                         Err(e) => self.message("Transfer failed", e),
                     }
-                    self.refresh(if upload { Side::Remote } else { Side::Local });
+                    if local_changed {
+                        self.refresh(Side::Local);
+                    }
+                    if remote_changed && self.connected() {
+                        self.refresh(Side::Remote);
+                    }
+                }
+                Event::SyncScanned { id, result } => {
+                    let Some(su) = &mut self.sync else { continue };
+                    if !matches!(su.stage, SyncStage::Scanning { id: cur, .. } if cur == id) {
+                        continue;
+                    }
+                    match result {
+                        Ok(scan) => {
+                            let (items, clashes) = sync::compare(&scan, su.dir, su.rule);
+                            su.local = scan.local_root.clone();
+                            su.remote = scan.remote_root.clone();
+                            su.stage = SyncStage::Preview { scan, items, clashes };
+                            self.status = "Compared folders".into();
+                        }
+                        Err(e) => {
+                            su.stage = SyncStage::Setup;
+                            if !e.ends_with("cancelled") {
+                                su.error = Some(e);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -628,6 +678,7 @@ impl App {
                 self.login.open = true;
                 self.login.error = None;
             }
+            Action::ShowSync(recent) => self.open_sync(recent),
             Action::Disconnect => {
                 if self.conn != ConnState::Disconnected {
                     for j in &self.jobs {
@@ -658,7 +709,7 @@ impl App {
     }
 
     fn modal_open(&self) -> bool {
-        self.login.open || self.dialog.is_some() || self.host_key.is_some()
+        self.login.open || self.dialog.is_some() || self.host_key.is_some() || self.sync.is_some()
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
@@ -700,6 +751,9 @@ impl App {
             }
             if busy && cmd && key(Key::D) {
                 actions.push(Action::Disconnect);
+            }
+            if connected && cmd && key(Key::S) {
+                actions.push(Action::ShowSync(None));
             }
             if cmd && key(Key::B) {
                 actions.push(Action::AddBookmark(side));
@@ -768,6 +822,20 @@ impl App {
                     if ui.add(egui::Button::new("Delete").shortcut_text(keys("F8 / Del", "Cmd+Backspace"))).clicked() {
                         actions.push(Action::Delete(side));
                     }
+                    ui.separator();
+                    if ui.add_enabled(connected, egui::Button::new("Synchronize folders…").shortcut_text(keys("Ctrl+S", "Cmd+S"))).clicked() {
+                        actions.push(Action::ShowSync(None));
+                    }
+                    let recent = self.recent_syncs();
+                    ui.add_enabled_ui(connected && !recent.is_empty(), |ui| {
+                        ui.menu_button("Run a recent sync again", |ui| {
+                            for (i, r) in recent {
+                                if ui.button(recent_label(&r)).on_hover_text(recent_hover(&r)).clicked() {
+                                    actions.push(Action::ShowSync(Some(i)));
+                                }
+                            }
+                        });
+                    });
                 });
                 ui.menu_button("View", |ui| {
                     if ui.checkbox(&mut self.cfg.show_hidden, "Show hidden files").changed() {
@@ -813,6 +881,14 @@ impl App {
                 }
                 if ui.button("🗑 Delete").on_hover_text(keys("F8 / Delete", "Cmd+Backspace")).clicked() {
                     actions.push(Action::Delete(side));
+                }
+                ui.separator();
+                if ui
+                    .add_enabled(connected, egui::Button::new("🔃 Synchronize"))
+                    .on_hover_text(format!("Compare a local and a remote folder and copy what differs ({})", keys("Ctrl+S", "Cmd+S")))
+                    .clicked()
+                {
+                    actions.push(Action::ShowSync(None));
                 }
             });
             ui.add_space(2.0);
@@ -1126,6 +1202,419 @@ impl App {
 
 /// Narrowest a pane may get: enough for the toolbar buttons and the start
 /// of the file names.
+// ------------------------------------------------------------ synchronise
+
+fn recent_label(r: &RecentSync) -> String {
+    let dir = match r.direction {
+        SyncDir::Both => "both ways",
+        SyncDir::Upload => "upload only",
+        SyncDir::Download => "download only",
+    };
+    format!("{}  <->  {}   ({dir}, {})", short_path(&r.local), short_path(&r.remote), util::format_time(Some(r.when)))
+}
+
+/// Keeps the last folders of a long path: `…/projects/site`.
+fn short_path(p: &str) -> String {
+    const MAX: usize = 38;
+    if p.chars().count() <= MAX {
+        return p.to_string();
+    }
+    let sep = if p.contains('\\') && !p.contains('/') { '\\' } else { '/' };
+    let mut out = String::new();
+    for part in p.trim_end_matches(sep).rsplit(sep) {
+        let next = if out.is_empty() { part.to_string() } else { format!("{part}{sep}{out}") };
+        if next.chars().count() > MAX - 2 && !out.is_empty() {
+            break;
+        }
+        out = next;
+    }
+    format!("…{sep}{out}")
+}
+
+fn recent_hover(r: &RecentSync) -> String {
+    format!("Local:  {}\nRemote: {}", r.local, r.remote)
+}
+
+enum Do {
+    Close,
+    Compare,
+    Back,
+    Run,
+}
+
+fn sync_preview(ui: &mut egui::Ui, width: f32, dir: SyncDir, scan: &sync::Scan, items: &mut [sync::Item], clashes: usize) -> Option<Do> {
+    use sync::Kind;
+    let mut action = None;
+    ui.label(RichText::new(format!("Local:  {}\nRemote: {}", scan.local_root, scan.remote_root)).weak());
+    ui.add_space(4.0);
+
+    // Summary of what will happen with the current choices.
+    let (mut up, mut down, mut up_b, mut down_b, mut conflicts) = (0, 0, 0u64, 0u64, 0);
+    for it in items.iter() {
+        if it.kind == Kind::Conflict {
+            conflicts += 1;
+        }
+        if !it.include {
+            continue;
+        }
+        match sync::winner(it, dir) {
+            Some(sync::Winner::Local) => {
+                up += 1;
+                up_b += it.local.map_or(0, |s| s.size);
+            }
+            Some(sync::Winner::Remote) => {
+                down += 1;
+                down_b += it.remote.map_or(0, |s| s.size);
+            }
+            None => {}
+        }
+    }
+    let mut summary = format!(
+        "{up} to upload ({}), {down} to download ({}), {conflicts} differ on both sides",
+        util::human_size(up_b),
+        util::human_size(down_b)
+    );
+    if scan.skipped > 0 {
+        summary.push_str(&format!(" · {} links/special files skipped", scan.skipped));
+    }
+    if clashes > 0 {
+        summary.push_str(&format!(" · {clashes} file/folder name clashes skipped"));
+    }
+    ui.label(summary);
+
+    if items.is_empty() {
+        ui.add_space(10.0);
+        ui.label(RichText::new("✔ The folders are already in sync.").strong());
+        ui.add_space(10.0);
+    } else {
+        if conflicts > 0 {
+            ui.horizontal(|ui| {
+                ui.label(format!("For all {conflicts} files that differ:"));
+                for r in Resolve::ALL {
+                    if ui.button(resolve_short(r)).on_hover_text(r.label()).clicked() {
+                        for it in items.iter_mut().filter(|i| i.kind == Kind::Conflict) {
+                            it.resolve = r;
+                        }
+                    }
+                }
+            });
+        }
+        ui.add_space(4.0);
+        let spacing = ui.spacing().item_spacing.x;
+        let fixed = [22.0, 130.0, 170.0, 170.0, 120.0];
+        let path_w = (width - fixed.iter().sum::<f32>() - spacing * 6.0).max(120.0);
+        let row_h = 22.0;
+        egui_extras::TableBuilder::new(ui)
+            .id_salt("sync_items")
+            .striped(true)
+            .cell_layout(Layout::left_to_right(Align::Center))
+            .max_scroll_height(340.0)
+            .min_scrolled_height(160.0)
+            .column(egui_extras::Column::exact(fixed[0]))
+            .column(egui_extras::Column::exact(fixed[1]).clip(true))
+            .column(egui_extras::Column::exact(path_w).clip(true))
+            .column(egui_extras::Column::exact(fixed[2]).clip(true))
+            .column(egui_extras::Column::exact(fixed[3]).clip(true))
+            .column(egui_extras::Column::exact(fixed[4]))
+            .header(20.0, |mut h| {
+                let all = items.iter().all(|i| i.include);
+                h.col(|ui| {
+                    let mut v = all;
+                    if ui.checkbox(&mut v, "").on_hover_text("Select all / none").changed() {
+                        for it in items.iter_mut() {
+                            it.include = v;
+                        }
+                    }
+                });
+                for t in ["Action", "File", "Local", "Remote", "If different"] {
+                    h.col(|ui| {
+                        ui.strong(t);
+                    });
+                }
+            })
+            .body(|body| {
+                body.rows(row_h, items.len(), |mut row| {
+                    let i = row.index();
+                    let it = &mut items[i];
+                    let win = sync::winner(it, dir);
+                    let what = sync::outcome(it, dir);
+                    row.col(|ui| {
+                        ui.checkbox(&mut it.include, "");
+                    });
+                    row.col(|ui| {
+                        let t = RichText::new(what);
+                        ui.label(if what == "Skip" { t.weak() } else { t });
+                    });
+                    row.col(|ui| {
+                        ui.add(egui::Label::new(it.rel.as_str()).truncate()).on_hover_text(it.rel.as_str());
+                    });
+                    for (stat, side) in [(it.local, sync::Winner::Local), (it.remote, sync::Winner::Remote)] {
+                        row.col(|ui| {
+                            let t = RichText::new(stat_text(stat));
+                            ui.label(if it.kind == Kind::Conflict && win == Some(side) && it.include { t.strong() } else { t });
+                        });
+                    }
+                    row.col(|ui| {
+                        if it.kind == Kind::Conflict {
+                            egui::ComboBox::from_id_salt(("resolve", i)).selected_text(resolve_short(it.resolve)).width(110.0).show_ui(ui, |ui| {
+                                for r in Resolve::ALL {
+                                    ui.selectable_value(&mut it.resolve, r, r.label());
+                                }
+                            });
+                        }
+                    });
+                });
+            });
+    }
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        let n = up + down;
+        // With no files to copy there may still be empty folders to create.
+        let folders = if n == 0 { sync::plan(scan, items, dir).len() } else { 0 };
+        let label = if n > 0 { format!("Synchronize ({n} files)") } else if folders > 0 { format!("Create {folders} folder(s)") } else { "Synchronize".into() };
+        if ui.add_enabled(n + folders > 0, egui::Button::new(label)).clicked() {
+            action = Some(Do::Run);
+        }
+        if ui.button("Back").clicked() {
+            action = Some(Do::Back);
+        }
+        if ui.button("Close").clicked() {
+            action = Some(Do::Close);
+        }
+    });
+    action
+}
+
+fn resolve_short(r: Resolve) -> &'static str {
+    match r {
+        Resolve::Newer => "Later file",
+        Resolve::Larger => "Larger file",
+        Resolve::KeepBoth => "Keep both",
+        Resolve::Skip => "Skip",
+    }
+}
+
+fn stat_text(s: Option<sync::Stat>) -> String {
+    match s {
+        Some(s) => format!("{}  {}", util::human_size(s.size), util::format_time(Some(s.mtime))),
+        None => "—".into(),
+    }
+}
+
+impl App {
+    /// Saved syncs for the server we are connected to, with their config index.
+    fn recent_syncs(&self) -> Vec<(usize, RecentSync)> {
+        let host = self.site.as_ref().map(Site::address).unwrap_or_default();
+        self.cfg.recent_syncs.iter().cloned().enumerate().filter(|(_, r)| r.host == host).collect()
+    }
+
+    fn open_sync(&mut self, recent: Option<usize>) {
+        if !self.connected() {
+            self.status = "Connect to a server before synchronizing".into();
+            return;
+        }
+        let mut su = SyncUi {
+            local: self.local.path.clone(),
+            remote: self.remote_pane.path.clone(),
+            dir: SyncDir::Both,
+            rule: Resolve::Newer,
+            stage: SyncStage::Setup,
+            error: None,
+        };
+        let recent = recent.and_then(|i| self.cfg.recent_syncs.get(i)).cloned();
+        if let Some(r) = &recent {
+            su.local = r.local.clone();
+            su.remote = r.remote.clone();
+            su.dir = r.direction;
+            su.rule = r.resolve;
+        }
+        self.sync = Some(su);
+        if recent.is_some() {
+            self.start_scan();
+        }
+    }
+
+    fn start_scan(&mut self) {
+        let Some(su) = &mut self.sync else { return };
+        let (local, remote) = (su.local.trim().to_string(), su.remote.trim().to_string());
+        if local.is_empty() || remote.is_empty() {
+            su.error = Some("Choose both a local and a remote folder.".into());
+            return;
+        }
+        su.error = None;
+        let id = self.next_scan;
+        self.next_scan += 1;
+        let cancel = Arc::new(AtomicBool::new(false));
+        su.stage = SyncStage::Scanning { id, cancel: cancel.clone() };
+        self.remote.send(Cmd::SyncScan { id, local, remote, cancel });
+    }
+
+    fn start_sync_run(&mut self) {
+        let Some(su) = self.sync.take() else { return };
+        let SyncStage::Preview { scan, items, .. } = su.stage else { return };
+        let ops = sync::plan(&scan, &items, su.dir);
+        // Remember this pair so it can be run again from the drop-down.
+        let host = self.site.as_ref().map(Site::address).unwrap_or_default();
+        let entry = RecentSync {
+            host,
+            local: scan.local_root.clone(),
+            remote: scan.remote_root.clone(),
+            direction: su.dir,
+            resolve: su.rule,
+            when: chrono::Local::now().timestamp(),
+        };
+        self.cfg.recent_syncs.retain(|r| !(r.host == entry.host && r.local == entry.local && r.remote == entry.remote));
+        self.cfg.recent_syncs.insert(0, entry);
+        self.cfg.recent_syncs.truncate(20);
+        self.save_cfg();
+        if ops.is_empty() {
+            self.status = "Nothing to copy — the folders are in sync".into();
+            return;
+        }
+        let job = Job { id: self.next_job, cancel: Arc::new(AtomicBool::new(false)) };
+        self.next_job += 1;
+        self.jobs.push(JobUi {
+            id: job.id,
+            label: format!("Sync: {} with {}", scan.local_root, scan.remote_root),
+            file: "Queued".into(),
+            done: 0,
+            total: 0,
+            cancel: job.cancel.clone(),
+        });
+        self.remote.send(Cmd::SyncRun { job, local_root: scan.local_root, remote_root: scan.remote_root, ops });
+    }
+
+    fn sync_ui(&mut self, ctx: &egui::Context) {
+        if self.sync.is_none() {
+            return;
+        }
+        let recent = self.recent_syncs();
+        let (local_cwd, remote_cwd) = (self.local.path.clone(), self.remote_pane.path.clone());
+        let status = self.status.clone();
+        let Some(su) = &mut self.sync else { return };
+        let width = (ctx.content_rect().width() - 60.0).clamp(460.0, 1000.0);
+        let mut action = None;
+        egui::Modal::new(egui::Id::new("sync")).show(ctx, |ui| {
+            ui.set_width(width);
+            ui.heading("Synchronize folders");
+            ui.add_space(6.0);
+            match &mut su.stage {
+                SyncStage::Setup => {
+                    if !recent.is_empty() {
+                        ui.horizontal(|ui| {
+                            ui.label("Recent:");
+                            egui::ComboBox::from_id_salt("recent_sync")
+                                .selected_text("Choose a recent sync to run again…")
+                                .width(width - 70.0)
+                                .truncate()
+                                .show_ui(ui, |ui| {
+                                    for (_, r) in &recent {
+                                        if ui.selectable_label(false, recent_label(r)).on_hover_text(recent_hover(r)).clicked() {
+                                            su.local = r.local.clone();
+                                            su.remote = r.remote.clone();
+                                            su.dir = r.direction;
+                                            su.rule = r.resolve;
+                                            action = Some(Do::Compare);
+                                        }
+                                    }
+                                });
+                        });
+                        ui.add_space(6.0);
+                    }
+                    egui::Grid::new("sync_form").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
+                        ui.label("Local folder");
+                        ui.horizontal(|ui| {
+                            ui.add(egui::TextEdit::singleline(&mut su.local).desired_width(width - 230.0));
+                            if ui.button("Use left pane").clicked() {
+                                su.local = local_cwd.clone();
+                            }
+                        });
+                        ui.end_row();
+                        ui.label("Remote folder");
+                        ui.horizontal(|ui| {
+                            ui.add(egui::TextEdit::singleline(&mut su.remote).desired_width(width - 230.0));
+                            if ui.button("Use right pane").clicked() {
+                                su.remote = remote_cwd.clone();
+                            }
+                        });
+                        ui.end_row();
+                        ui.label("Direction");
+                        ui.horizontal(|ui| {
+                            for d in SyncDir::ALL {
+                                ui.radio_value(&mut su.dir, d, d.label());
+                            }
+                        });
+                        ui.end_row();
+                        ui.label("Same file differs");
+                        egui::ComboBox::from_id_salt("sync_rule").selected_text(su.rule.label()).width(220.0).show_ui(ui, |ui| {
+                            for r in Resolve::ALL {
+                                ui.selectable_value(&mut su.rule, r, r.label());
+                            }
+                        });
+                        ui.end_row();
+                    });
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(
+                            "Files that exist on only one side are copied to the other. Nothing is deleted. \
+                             You can review every change, and choose per file, before anything is copied.",
+                        )
+                        .weak(),
+                    );
+                    if let Some(e) = &su.error {
+                        ui.add_space(4.0);
+                        ui.colored_label(ui.visuals().error_fg_color, e.as_str());
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Compare").clicked() {
+                            action = Some(Do::Compare);
+                        }
+                        if ui.button("Cancel").clicked() {
+                            action = Some(Do::Close);
+                        }
+                    });
+                }
+                SyncStage::Scanning { cancel, .. } => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(status.as_str());
+                    });
+                    ui.add_space(8.0);
+                    if ui.button("Cancel").clicked() {
+                        cancel.store(true, Ordering::Relaxed);
+                        action = Some(Do::Back);
+                    }
+                }
+                SyncStage::Preview { scan, items, clashes } => {
+                    if let Some(a) = sync_preview(ui, width, su.dir, scan, items, *clashes) {
+                        action = Some(a);
+                    }
+                }
+            }
+        });
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            action = Some(Do::Close);
+        }
+        match action {
+            Some(Do::Close) => {
+                if let Some(SyncUi { stage: SyncStage::Scanning { cancel, .. }, .. }) = &self.sync {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                self.sync = None;
+            }
+            Some(Do::Compare) => self.start_scan(),
+            Some(Do::Back) => {
+                if let Some(su) = &mut self.sync {
+                    su.stage = SyncStage::Setup;
+                }
+            }
+            Some(Do::Run) => self.start_sync_run(),
+            None => {}
+        }
+    }
+}
+
 // ------------------------------------------------------------ shortcuts
 
 const MAC: bool = cfg!(target_os = "macos");
@@ -1151,6 +1640,9 @@ fn shortcut_hints(connected: bool, busy: bool) -> Vec<(&'static str, &'static st
         (keys("Ctrl+R", "Cmd+R"), "Refresh"),
         (keys("Ctrl+B", "Cmd+B"), "Bookmark"),
     ]);
+    if connected {
+        v.push((keys("Ctrl+S", "Cmd+S"), "Sync"));
+    }
     v.push(if busy { (keys("Ctrl+D", "Cmd+D"), "Disconnect") } else { (keys("Ctrl+N", "Cmd+N"), "Connect") });
     v
 }
@@ -1185,6 +1677,7 @@ fn shortcut_help() -> &'static str {
          Cmd+A  Select all\n\
          Cmd+R  Refresh\n\
          Cmd+B  Bookmark this folder\n\
+         Cmd+S  Synchronize folders\n\
          Cmd+N  New connection\n\
          Cmd+D  Disconnect\n\
          (F2 / F5 / F7 / F8 also work with fn)"
@@ -1200,6 +1693,7 @@ fn shortcut_help() -> &'static str {
          Ctrl+A  Select all\n\
          Ctrl+R  Refresh\n\
          Ctrl+B  Bookmark this folder\n\
+         Ctrl+S  Synchronize folders\n\
          Ctrl+N  New connection\n\
          Ctrl+D  Disconnect"
     }
@@ -1227,11 +1721,6 @@ fn launched_from_terminal() -> bool {
     std::env::var_os("TERM").is_some() || std::env::var_os("PROMPT").is_some() || std::env::var_os("PWD").is_some()
 }
 
-fn clean_local(p: PathBuf) -> String {
-    let s = p.to_string_lossy().into_owned();
-    // Strip the Windows verbatim prefix that canonicalize() adds.
-    s.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(s)
-}
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -1308,6 +1797,7 @@ impl eframe::App for App {
         self.login_ui(&ctx);
         self.dialog_ui(&ctx);
         self.host_key_ui(&ctx);
+        self.sync_ui(&ctx);
 
         for a in actions {
             self.apply(a);
