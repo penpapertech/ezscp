@@ -46,13 +46,21 @@ pub struct Bookmark {
     pub host: String,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub sites: Vec<Site>,
     pub local_bookmarks: Vec<Bookmark>,
     pub remote_bookmarks: Vec<Bookmark>,
     pub show_hidden: bool,
+    /// Width of the local pane as a fraction of the window (0..1).
+    pub split: f32,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config { sites: Vec::new(), local_bookmarks: Vec::new(), remote_bookmarks: Vec::new(), show_hidden: false, split: 0.5 }
+    }
 }
 
 fn config_path() -> Option<PathBuf> {

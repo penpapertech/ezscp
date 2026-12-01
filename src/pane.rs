@@ -324,19 +324,31 @@ pub fn pane_ui(ui: &mut egui::Ui, pane: &mut Pane, env: &PaneEnv, actions: &mut 
     };
 
     let table_rect = ui.available_rect_before_wrap();
+    // Drop the less important columns as the pane narrows so the names keep
+    // the room. Each layout gets its own id so column widths don't clash.
+    let ncols = match table_rect.width() {
+        w if w < 400.0 => 2,
+        w if w < 540.0 => 3,
+        _ => 4,
+    };
+    // Widths are recomputed every frame (rather than stored by the table) so
+    // the Name column always absorbs the change when the pane is resized.
+    const FIXED: [f32; 3] = [76.0, 124.0, 90.0]; // Size, Changed, Rights
+    let spacing = ui.spacing().item_spacing.x;
+    let fixed: f32 = FIXED[..ncols - 1].iter().map(|w| w + spacing).sum();
+    let name_w = (table_rect.width() - fixed - spacing - 4.0).max(90.0);
     // Registered before the table so that the rows, added later, win clicks.
     let bg = ui.interact(table_rect, egui::Id::new(("pane_bg", side)), Sense::click());
     let (sort, asc) = (pane.sort, pane.asc);
     let mut table = TableBuilder::new(ui)
-        .id_salt(("files", side))
+        .id_salt(("files", side, ncols))
         .striped(true)
-        .resizable(true)
         .sense(Sense::click_and_drag())
         .cell_layout(Layout::left_to_right(Align::Center))
-        .column(Column::initial(240.0).at_least(80.0).clip(true))
-        .column(Column::initial(76.0).at_least(40.0).clip(true))
-        .column(Column::initial(124.0).at_least(40.0).clip(true))
-        .column(Column::remainder().at_least(40.0).clip(true))
+        .column(Column::exact(name_w).clip(true))
+        .columns(Column::exact(FIXED[0]).clip(true), 1)
+        .columns(Column::exact(FIXED[1]).clip(true), (ncols >= 3) as usize)
+        .columns(Column::exact(FIXED[2]).clip(true), (ncols >= 4) as usize)
         .min_scrolled_height(0.0)
         .auto_shrink([false, false]);
     if let Some(row) = pane.scroll_to.take() {
@@ -346,7 +358,10 @@ pub fn pane_ui(ui: &mut egui::Ui, pane: &mut Pane, env: &PaneEnv, actions: &mut 
     }
     table
         .header(22.0, |mut header| {
-            for (label, col) in [("Name", Some(Sort::Name)), ("Size", Some(Sort::Size)), ("Changed", Some(Sort::Modified)), ("Rights", None)] {
+            for (label, col) in [("Name", Some(Sort::Name)), ("Size", Some(Sort::Size)), ("Changed", Some(Sort::Modified)), ("Rights", None)]
+                .into_iter()
+                .take(ncols)
+            {
                 header.col(|ui| {
                     let arrow = if col == Some(sort) { if asc { " ⏶" } else { " ⏷" } } else { "" };
                     let r = ui.add(egui::Label::new(RichText::new(format!("{label}{arrow}")).strong()).sense(Sense::click()));
@@ -370,12 +385,16 @@ pub fn pane_ui(ui: &mut egui::Ui, pane: &mut Pane, env: &PaneEnv, actions: &mut 
                         ui.label(util::human_size(e.size));
                     }
                 });
-                row.col(|ui| {
-                    ui.label(util::format_time(e.mtime));
-                });
-                row.col(|ui| {
-                    ui.label(RichText::new(util::format_perms(e.perms, e.is_dir, e.is_link)).monospace());
-                });
+                if ncols >= 3 {
+                    row.col(|ui| {
+                        ui.label(util::format_time(e.mtime));
+                    });
+                }
+                if ncols >= 4 {
+                    row.col(|ui| {
+                        ui.label(RichText::new(util::format_perms(e.perms, e.is_dir, e.is_link)).monospace());
+                    });
+                }
                 let resp = row.response();
                 if resp.double_clicked() {
                     open = Some(i);

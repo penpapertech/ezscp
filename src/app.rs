@@ -1085,6 +1085,25 @@ impl App {
     }
 }
 
+/// Narrowest a pane may get: enough for the toolbar buttons and the start
+/// of the file names.
+const MIN_PANE: f32 = 240.0;
+const DIVIDER: f32 = 6.0;
+
+fn clamp_split(full: egui::Rect, frac: f32) -> f32 {
+    let w = full.width().max(1.0);
+    let min = (MIN_PANE / w).min(0.5);
+    if frac.is_finite() { frac.clamp(min, 1.0 - min) } else { 0.5 }
+}
+
+fn split_rects(full: egui::Rect, frac: f32) -> (egui::Rect, egui::Rect, egui::Rect) {
+    let x = full.left() + full.width() * clamp_split(full, frac);
+    let left = egui::Rect::from_min_max(full.min, egui::pos2(x - DIVIDER / 2.0, full.bottom()));
+    let divider = egui::Rect::from_min_max(egui::pos2(x - DIVIDER / 2.0, full.top()), egui::pos2(x + DIVIDER / 2.0, full.bottom()));
+    let right = egui::Rect::from_min_max(egui::pos2(x + DIVIDER / 2.0, full.top()), full.max);
+    (left, divider, right)
+}
+
 /// True when started from a shell, where the working directory is meaningful.
 fn launched_from_terminal() -> bool {
     std::env::var_os("TERM").is_some() || std::env::var_os("PROMPT").is_some() || std::env::var_os("PWD").is_some()
@@ -1132,18 +1151,38 @@ impl eframe::App for App {
             focused: self.focus == Side::Remote,
             bookmarks: self.bookmarks_for(Side::Remote),
         };
-        let pane_frame = egui::Frame::new().inner_margin(egui::Margin::same(4));
         egui::CentralPanel::default().frame(egui::Frame::central_panel(ui.style()).inner_margin(0)).show(ui, |ui| {
-            let half = ui.available_width() / 2.0;
-            egui::Panel::left("local_pane")
-                .frame(pane_frame)
-                .resizable(true)
-                .default_size(half)
-                .min_size(200.0)
-                .show(ui, |ui| pane_ui(ui, &mut self.local, &local_env, &mut actions));
-            egui::CentralPanel::default()
-                .frame(pane_frame)
-                .show(ui, |ui| pane_ui(ui, &mut self.remote_pane, &remote_env, &mut actions));
+            let full = ui.max_rect();
+            let (left, divider, right) = split_rects(full, self.cfg.split);
+
+            // Divider: drag to resize; the split is kept as a fraction so both
+            // panes keep their proportions when the window is resized.
+            let resp = ui.interact(divider, egui::Id::new("pane_divider"), Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+            if resp.dragged() {
+                if let Some(p) = ui.ctx().pointer_interact_pos() {
+                    self.cfg.split = clamp_split(full, (p.x - full.left()) / full.width());
+                }
+            }
+            if resp.drag_stopped() {
+                self.save_cfg();
+            }
+            if resp.double_clicked() {
+                self.cfg.split = 0.5;
+                self.save_cfg();
+            }
+            let stroke = if resp.hovered() || resp.dragged() {
+                ui.visuals().widgets.hovered.fg_stroke
+            } else {
+                ui.visuals().widgets.noninteractive.bg_stroke
+            };
+            ui.painter().vline(divider.center().x, divider.y_range(), stroke);
+
+            for (rect, pane, env) in [(left, &mut self.local, &local_env), (right, &mut self.remote_pane, &remote_env)] {
+                let inner = rect.shrink(4.0);
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).id_salt(pane.side).layout(Layout::top_down(Align::Min)));
+                child.set_clip_rect(rect.intersect(ui.clip_rect()));
+                pane_ui(&mut child, pane, env, &mut actions);
+            }
         });
 
         crate::pane::drag_overlay(&ctx);

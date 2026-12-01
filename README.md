@@ -54,6 +54,7 @@ To build the app yourself on a Mac: `./macos/make-app.sh` (writes
 | Tab | Switch pane |
 | Ctrl+A, Ctrl/Shift+click | Select all / multi-select |
 | Ctrl+R / Ctrl+N | Refresh / new session |
+| Drag / double-click the divider | Resize panes / reset to 50:50 |
 
 Settings live in the platform config directory (`~/.config/ezscp/config.json`
 on Linux, `~/Library/Application Support/ezscp` on macOS,
